@@ -47,7 +47,7 @@ Append the ledger and patch accepted project state. One event, one command.
 <project-root> may be any directory inside the project (default: current directory).
 
 Options:
-  --agent <name>         Required. Your runtime: claude-code, codex, opencode, grok, cursor, zcode or hermes
+  --agent <name>         Required. Your runtime: claude-code, codex, opencode, grok, cursor, zcode, hermes or antigravity
   --changed <text>       Ledger line(s). Repeat or separate with ";;". Required with any CURRENT patch
   --replace <old>        Exact CURRENT.md text that occurs once; pair with --with
   --with <new>           Replacement for the matching --replace (repeat in order)

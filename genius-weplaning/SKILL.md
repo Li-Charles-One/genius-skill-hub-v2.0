@@ -30,7 +30,7 @@ Never record routine edits, process chatter, personal notes or ideas (flomo), th
 
 ## Commands
 
-`<skill_dir>` is this skill's directory. `<root>` is any directory inside the project: scripts use the nearest `.agent-memory` at or above it (init creates it in `<root>` itself). Write and init require `--agent <name>`, your runtime: `claude-code`, `codex`, `opencode`, `grok`, `cursor`, `zcode` or `hermes`; anything else is rejected.
+`<skill_dir>` is this skill's directory. `<root>` is any directory inside the project: scripts use the nearest `.agent-memory` at or above it (init creates it in `<root>` itself). Write and init require `--agent <name>`, your runtime: `claude-code`, `codex`, `opencode`, `grok`, `cursor`, `zcode`, `hermes` or `antigravity`; anything else is rejected.
 
 ```bash
 node <skill_dir>/scripts/weplaning-read.cjs <root> [--brief | --next N | --full | --find "<q>" | --json]

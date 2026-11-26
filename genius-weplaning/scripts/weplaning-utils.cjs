@@ -148,7 +148,7 @@ function truncateSummary(text, max = 120) {
 }
 
 // Runtimes allowed to sign the ledger. A skill, person or device name is not an agent.
-const AGENTS = ["claude-code", "codex", "opencode", "grok", "cursor", "zcode", "hermes"];
+const AGENTS = ["claude-code", "codex", "opencode", "grok", "cursor", "zcode", "hermes", "antigravity"];
 
 /** Ledger signature: a known runtime name, lowercased, plus the device that wrote the entry. */
 function agentTag(name) {

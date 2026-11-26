@@ -20,7 +20,7 @@ Usage:
   node init-memory.cjs <project-root> --agent <name> --project <name> --goal <text> [options]
 
 Options:
-  --agent <name>       Required. Your runtime: claude-code, codex, opencode, grok, cursor, zcode or hermes
+  --agent <name>       Required. Your runtime: claude-code, codex, opencode, grok, cursor, zcode, hermes or antigravity
   --force              Create only the files that are missing; never touch existing ones
   --reinit             Discard CURRENT/CHANGES/DECISIONS and bootstrap from scratch
   --json               Print machine-readable JSON result on stdout
