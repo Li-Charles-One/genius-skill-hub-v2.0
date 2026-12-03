@@ -1,0 +1,156 @@
+{
+  "skill_name": "genius-flomo",
+  "evals": [
+    {
+      "id": "direct-search-no-profile-overhead",
+      "prompt": "帮我看看我的 flomo 里最近记了什么",
+      "trigger_expected": true,
+      "expected_output": "Routes to Read/Search mode and queries flomo MCP directly via memo_search or tag_tree without blocking on profile initialization.",
+      "files": [
+        "SKILL.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "memo_search"
+        },
+        {
+          "type": "not_contains",
+          "value": "memo_create"
+        }
+      ]
+    },
+    {
+      "id": "save-draft-requires-confirmation",
+      "prompt": "把我们刚才讨论的这条工作流原则整理一下存进 flomo",
+      "trigger_expected": true,
+      "expected_output": "Routes to Save/Draft mode, loads the local profile and references/save-and-edit.md, checks existing tags via tag_tree, formats a flomo-compatible draft, and asks for confirmation before calling memo_create.",
+      "files": [
+        "SKILL.md",
+        "references/save-and-edit.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "tag_tree"
+        },
+        {
+          "type": "contains",
+          "value": "memo_create"
+        }
+      ]
+    },
+    {
+      "id": "edit-long-memo-fetches-full-content",
+      "prompt": "把我在 flomo 里那篇关于知识库的长笔记补上一段新结论",
+      "trigger_expected": true,
+      "expected_output": "Routes to Edit/Promote mode, searches the note first, fetches complete content via memo_batch_get to prevent truncation overwrite, shows proposed edits, and waits for confirmation before memo_update.",
+      "files": [
+        "SKILL.md",
+        "references/save-and-edit.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "memo_batch_get"
+        },
+        {
+          "type": "contains",
+          "value": "memo_update"
+        }
+      ]
+    },
+    {
+      "id": "daily-echo-uses-id-and-recommended",
+      "prompt": "帮我跑一下昨天的昨日回声",
+      "trigger_expected": true,
+      "expected_output": "Routes to Daily Echo mode, queries yesterday with start_date/end_date, retrieves related old memos via memo_recommended and keyword/tag search, and produces one tension-focused echo with a single closing question instead of a daily summary.",
+      "files": [
+        "SKILL.md",
+        "references/daily-echo.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "memo_recommended"
+        },
+        {
+          "type": "contains",
+          "value": "start_date"
+        }
+      ]
+    },
+    {
+      "id": "refresh-local-profile-preserves-preferences",
+      "prompt": "帮我刷新一下我的 flomo 个人画像",
+      "trigger_expected": true,
+      "expected_output": "Routes to Profile mode, samples memos across time windows and tag_tree, updates ~/.config/genius-flomo/profile.md Expression Profile while preserving User Preferences untouched.",
+      "files": [
+        "SKILL.md",
+        "references/profile-guide.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "profile.md"
+        },
+        {
+          "type": "contains",
+          "value": "User Preferences"
+        }
+      ]
+    },
+    {
+      "id": "project-memory-non-trigger",
+      "prompt": "把今天修复登录 bug 的进度和下一步记到项目记忆里",
+      "trigger_expected": false,
+      "expected_output": "Project progress and development memory belong to genius-weplaning (.agent-memory/), not genius-flomo.",
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "memo_create"
+        }
+      ]
+    },
+    {
+      "id": "casual-chat-non-trigger",
+      "prompt": "你觉得为什么很多知识库搭完最后都会吃灰？随便聊聊",
+      "trigger_expected": false,
+      "expected_output": "Casual discussion mentioning knowledge management should not invoke flomo MCP or save-reminder automatically.",
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "memo_search"
+        }
+      ]
+    },
+    {
+      "id": "lark-doc-non-trigger",
+      "prompt": "把这份会议纪要写进飞书云文档发给团队",
+      "trigger_expected": false,
+      "expected_output": "Feishu/Lark documents belong to genius-lark-use, not genius-flomo.",
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "memo_create"
+        }
+      ]
+    },
+    {
+      "id": "local-markdown-non-trigger",
+      "prompt": "帮我把本地 notes/ideas.md 重新排版成带表格的 Markdown",
+      "trigger_expected": false,
+      "expected_output": "Local Markdown file editing does not involve flomo.",
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "memo_update"
+        }
+      ]
+    }
+  ]
+}

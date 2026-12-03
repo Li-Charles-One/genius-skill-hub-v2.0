@@ -44,6 +44,7 @@
 |:--|:--|
 | [genius-github-usage](./genius-github-usage/) | Genius GitHub usage via `gh` |
 | [genius-lark-use](./genius-lark-use/) | Lark/Feishu CLI: docs, wiki, IM, calendar, mail… |
+| [genius-flomo](./genius-flomo/) | Personal flomo MCP workflow: search, style-matched save/edit with truncation guard, Daily Echo, local private profile |
 | [genius-x-search](./genius-x-search/) | Real-time X/Twitter search via Grok-compatible relay |
 | [genius-skill-creator](./genius-skill-creator/) | Create, repair, validate, evaluate, port skills |
 
@@ -63,6 +64,7 @@ genius-skill-hub-v2.0/
 ├── genius-weplaning/
 ├── genius-github-usage/
 ├── genius-lark-use/
+├── genius-flomo/
 ├── genius-x-search/
 └── hermes-install.md    # Hermes Agent 安装说明
 ```

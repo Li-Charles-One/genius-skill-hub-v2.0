@@ -1,0 +1,8 @@
+interface:
+  display_name: "Genius flomo"
+  short_description: "flomo MCP 检索、按风格起草保存、长文防截断修改、昨日回声与个人画像维护。"
+  brand_color: "#30CF79"
+  default_prompt: "Use $genius-flomo to search, draft/save, edit, run Daily Echo, or refresh the local flomo profile via flomo MCP."
+
+policy:
+  allow_implicit_invocation: true
