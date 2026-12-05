@@ -1,6 +1,6 @@
 ---
 name: genius-openscreen
-description: "Genius OpenScreen 录屏剪辑：通过 OpenScreen MCP 把一条录屏剪成节奏紧凑、有动感的演示片：剪掉画面静止的停顿（没有人声时按画面静止加光标静止来判定）、点击和打字时推近并让光标居中、划词拖选时用一个固定镜头框住整段选区、场景切换时拉远再推近、给 AI 输出等待段加速、截帧验收，按需导出。用户说「把这条录屏剪紧凑点」「去掉录屏里的停顿」「缩放不够动感」「要跟着鼠标走、鼠标居中」「划词的时候也要放大跟踪」「AI 输出那段太慢，加速一下」「OpenScreen 里这条 take 帮我剪一下」时使用。不要用于字幕或花字（用 genius-subtitle），不要用于镜头表或素材说明书（用 genius-footage），不要用于配音、音效、配乐（用 genius-sound），不要用于用 Remotion 做产品宣传片（用 video-shotcraft），不要用于视频内容总结（用 genius-omni），也不要用于只录屏不剪辑。"
+description: "Genius OpenScreen 录屏剪辑：通过 OpenScreen MCP 把一条录屏剪成节奏紧凑、有动感的演示片：剪掉画面静止的停顿（没有人声时按画面静止加光标静止来判定）、点击和打字时推近并让光标居中、划词拖选时用一个固定镜头框住整段选区、场景切换时拉远再推近、给 AI 输出等待段加速、截帧验收，按需导出。用户说「把这条录屏剪紧凑点」「去掉录屏里的停顿」「缩放不够动感」「要跟着鼠标走、鼠标居中」「划词的时候也要放大跟踪」「AI 输出那段太慢，加速一下」「OpenScreen 里这条 take 帮我剪一下」时使用。不要用于字幕或花字（用 genius-subtitle），不要用于镜头表或素材说明书（用 genius-footage），不要用于配音、音效、配乐（用 genius-sound），不要用于用 Remotion 做产品宣传片（用 video-shotcraft），不要用于视频内容总结，也不要用于只录屏不剪辑。"
 metadata:
   version: "1.1.0"
 ---

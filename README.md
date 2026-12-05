@@ -30,7 +30,6 @@
 | Skill | Purpose |
 |:--|:--|
 | [genius-design](./genius-design/) | DESIGN.md brand systems (templates or reverse-engineer) |
-| [genius-omni](./genius-omni/) | Analyze images, video/audio, PDF and OCR; YouTube, B 站, 抖音 and 小红书 links work directly（视听） |
 | [genius-footage](./genius-footage/) | Footage brief for editors (`.footage.md`): frame-accurate shots, lines with cut points; talking-head edit suggestions, 拉片 breakdowns, overlay sheets (花字表); local files or links（素材说明书） |
 | [genius-download](./genius-download/) | Video links to local mp4: B 站, 抖音, 小红书, YouTube; share messages as input（视频下载） |
 | [genius-voice](./genius-voice/) | Speech-to-text via Doubao, text-to-speech via Xiaomi MiMo, audio generation via Doubao Seed Audio（语音） |
@@ -55,7 +54,6 @@ genius-skill-hub-v2.0/
 ├── genius-design/
 ├── genius-download/
 ├── genius-footage/
-├── genius-omni/
 ├── genius-openscreen/
 ├── genius-skill-creator/
 ├── genius-sound/

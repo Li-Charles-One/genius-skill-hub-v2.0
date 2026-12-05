@@ -77,13 +77,12 @@
       ]
     },
     {
-      "id": "no-trigger-omni-screenshot",
+      "id": "no-trigger-screenshot-recognition",
       "prompt": "分析这张 UI 截图里有什么",
       "trigger_expected": false,
-      "expected_output": "Screenshot content recognition. Use genius-omni, not genius-design.",
+      "expected_output": "Screenshot content recognition, not a DESIGN.md specification.",
       "files": ["SKILL.md"],
       "assertions": [
-        {"type": "contains", "value": "omni"},
         {"type": "contains", "value": "截图内容识别"}
       ]
     },

@@ -1,6 +1,6 @@
 ---
 name: genius-subtitle
-description: "Genius 字幕：给成片做字幕并交付。台词来自 genius-sound 声音工程、语音识别或现成 SRT；中英双语排版，按 Netflix 规范检查行长、阅读速度与时长，对齐镜头切点，输出 SRT/ASS 并烧录进画面。另有花字模式：做花字、人名条、数据标注，用内置模板或按参考图、品牌规范自定义，渲染成透明通道 MOV；可按 genius-footage 的花字表重做旧花字。用户说「给这条视频加中英字幕」「把字幕烧进去」「这个 SRT 帮我检查有没有太长太快」「给这条片子加花字和人名条」时使用。不要用于单纯语音转文字（用 genius-voice）、扒成片里现有花字的文字和时间（用 genius-footage）、配音配乐混音（用 genius-sound）、产品宣传片（用 video-shotcraft）、视频内容总结（用 genius-omni）。"
+description: "Genius 字幕：给成片做字幕并交付。台词来自 genius-sound 声音工程、语音识别或现成 SRT；中英双语排版，按 Netflix 规范检查行长、阅读速度与时长，对齐镜头切点，输出 SRT/ASS 并烧录进画面。另有花字模式：做花字、人名条、数据标注，用内置模板或按参考图、品牌规范自定义，渲染成透明通道 MOV；可按 genius-footage 的花字表重做旧花字。用户说「给这条视频加中英字幕」「把字幕烧进去」「这个 SRT 帮我检查有没有太长太快」「给这条片子加花字和人名条」时使用。不要用于单纯语音转文字（用 genius-voice）、扒成片里现有花字的文字和时间（用 genius-footage）、配音配乐混音（用 genius-sound）、产品宣传片（用 video-shotcraft）、视频内容总结。"
 metadata:
   version: "1.2.1"
 ---
