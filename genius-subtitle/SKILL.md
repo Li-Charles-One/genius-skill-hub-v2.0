@@ -1,13 +1,13 @@
 ---
 name: genius-subtitle
-description: "Genius 字幕：给成片做字幕并交付。台词来自 genius-sound 声音工程、语音识别或现成 SRT；中英双语排版，按 Netflix 规范检查行长、阅读速度与时长，对齐镜头切点，输出 SRT/ASS 并烧录进画面。另有花字模式：做花字、人名条、数据标注，用内置模板或按参考图、品牌规范自定义，渲染成透明通道 MOV；可按 genius-footage 的花字表重做旧花字。用户说「给这条视频加中英字幕」「把字幕烧进去」「这个 SRT 帮我检查有没有太长太快」「给这条片子加花字和人名条」时使用。不要用于单纯语音转文字（用 genius-voice）、扒成片里现有花字的文字和时间（用 genius-footage）、配音配乐混音（用 genius-sound）、产品宣传片（用 video-shotcraft）、视频内容总结。"
+description: "Genius 字幕：给成片做字幕并交付。台词来自已有声音工程、带时间轴的转写 JSON 或 SRT；中英双语排版，按 Netflix 规范检查行长、阅读速度与时长，对齐镜头切点，输出 SRT/ASS 并烧录进画面。另有花字模式：做花字、人名条、数据标注，用内置模板或按参考图、品牌规范自定义，渲染成透明通道 MOV；可按已有花字表重做旧花字。用户说「给这条视频加中英字幕」「把字幕烧进去」「这个 SRT 帮我检查有没有太长太快」「给这条片子加花字和人名条」时使用。不要用于单纯语音转文字、提取成片现有花字或配音配乐混音、产品宣传片（用 video-shotcraft）、视频内容总结。"
 metadata:
   version: "1.2.1"
 ---
 
 # Genius Subtitle（字幕）
 
-This skill exists to **put subtitles on a finished video**: get the text (a genius-sound project, ASR, or an SRT), translate, check against subtitle limits, render SRT and ASS, burn in. One folder per video, driven by `subs.json`; `scripts/subs.py` does the work, ASR goes through **genius-voice**, shots come from **genius-footage**. Rules, limits and sources: `references/rules.md`.
+This skill exists to **put subtitles on a finished video**: import existing text from a sound project, ASR JSON or SRT, translate, check against subtitle limits, render SRT and ASS, burn in. One folder per video, driven by `subs.json`; `scripts/subs.py` does the work, shots come from footage metadata or ffmpeg scene detection. Rules, limits and sources: `references/rules.md`.
 
 **花字模式** (designed captions, name bars, data callouts; not dialogue subtitles) is `scripts/huazi.py`, one folder per video driven by `huazi.json`; workflow, schema, templates, alpha and custom templates: `references/huazi.md`.
 
@@ -22,8 +22,8 @@ This skill exists to **put subtitles on a finished video**: get the text (a geni
 
 | The user has | Command |
 |---|---|
-| A genius-sound project (lines and translations already written) | `init <project>/out/<title>_mix.mp4 --dir <project>`, then `from-sound <project>` |
-| A video with speech and no text | `init <video>`, then `from-asr <dir> --language zh\|en` |
+| An existing sound project (lines and translations already written) | `init <project>/out/<title>_mix.mp4 --dir <project>`, then `from-sound <project>` |
+| An existing timestamped transcription in `<dir>/work/asr.json` | `init <video> --dir <dir>` if needed, then `from-asr <dir> --language zh\|en` |
 | An SRT (one language or bilingual) | `init <video>`, then `from-srt <dir> <file.srt>` |
 
 Then translate into every `layout` language (`events[].text`), `check`, fix, `render`.
@@ -55,7 +55,7 @@ python3 "<skill_dir>/scripts/huazi.py" render <dir> [--ids …] [--format hevc|p
 python3 "<skill_dir>/scripts/huazi.py" new-template <id> [--from T] [--name 名称]
 ```
 
-`<skill_dir>` is this skill folder; on Windows use `python`. Needs `ffmpeg` / `ffprobe`; genius-voice for `from-asr`. Stdlib only, except burning when ffmpeg lacks the `subtitles` filter: then run `render` with a Python that has Pillow (a venv: `python3 -m venv .venv`, then `.venv/bin/pip install Pillow`; Windows `.venv\Scripts\pip`). `--check` reports which burn path is available. `huazi.py` also needs a Chromium browser (Chrome, Edge, Chromium or Brave; `HUAZI_BROWSER` to point at one) and Source Han Sans SC installed; HEVC with alpha needs macOS (VideoToolbox).
+`<skill_dir>` is this skill folder; on Windows use `python`. Needs `ffmpeg` / `ffprobe`. Stdlib only, except burning when ffmpeg lacks the `subtitles` filter: then run `render` with a Python that has Pillow (a venv: `python3 -m venv .venv`, then `.venv/bin/pip install Pillow`; Windows `.venv\Scripts\pip`). `--check` reports which burn path is available. `huazi.py` also needs a Chromium browser (Chrome, Edge, Chromium or Brave; `HUAZI_BROWSER` to point at one) and Source Han Sans SC installed; HEVC with alpha needs macOS (VideoToolbox).
 
 ## Workflow
 
@@ -65,11 +65,11 @@ python3 "<skill_dir>/scripts/huazi.py" new-template <id> [--from T] [--name 名�
 4. `check`; fix LINE / FAST / SHORT / GAP / MISSING (`references/rules.md`); check again.
 5. `render`; grab a frame inside two or three events to check placement.
 
-Inside a genius-sound project the files land in `<project>/out/`, where `deliver pack` picks them up; re-burn after every new mix (pack skips a burned video older than the mix).
+Inside an existing sound project the files land in `<project>/out/`. Re-burn after every new mix.
 
 ## Report
 
-The SRT, ASS and burned video paths, the burn path (libass or PNG overlay) and placement (letterbox bar or picture bottom), the `check` lines still flagged, and which text came from ASR unreviewed. Failures print `Error [CODE]: …`: `INPUT_NOT_FOUND` 3, `UNSUPPORTED_FORMAT` 4, `DEPENDENCY_MISSING` 5, `PROVIDER_ERROR` 6, `TIMEOUT` 7. Report the code and message as-is.
+The SRT, ASS and burned video paths, the burn path (libass or PNG overlay) and placement (letterbox bar or picture bottom), the `check` lines still flagged, and which text came from ASR unreviewed. Failures print `Error [CODE]: …`: `INPUT_NOT_FOUND` 3, `UNSUPPORTED_FORMAT` 4, `DEPENDENCY_MISSING` 5, `TIMEOUT` 7. Report the code and message as-is.
 
 花字: the preview sheet path(s), the template and brand colour, the MOV format and its alpha mode (HEVC premultiplied / ProRes straight), the burned preview and `out/huazi.md` paths, and any item changed from the source text or left unchecked.
 

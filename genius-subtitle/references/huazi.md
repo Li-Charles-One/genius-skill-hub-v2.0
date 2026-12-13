@@ -6,7 +6,7 @@ Designed captions (花字), name bars (人名条) and data callouts laid over a 
 
 1. `huazi.py --check`: ffmpeg, a browser (Chrome / Edge / Chromium / Brave, or `HUAZI_BROWSER`), HEVC-alpha support, Source Han Sans SC.
 2. Pick a style: `huazi.py templates` lists the built-in ones (t1–t7) and custom ones. Ask the user for the brand colour (6 hex digits) unless given; a template's `default_brand` is its reference look (t5 is meant for gold).
-3. `huazi.py init <video> --template T --brand HEX`. With `<video>.overlays.json` next to the video (genius-footage overlay sheet) or `--overlays FILE`, every 花字 and 人名条 becomes an item with its frames, side and height; otherwise `items` is empty and you write them.
+3. `huazi.py init <video> --template T --brand HEX`. With `<video>.overlays.json` next to the video or `--overlays FILE`, every 花字 and 人名条 becomes an item with its frames, side and height; otherwise `items` is empty and you write them.
 4. Edit `huazi.json` items (schema below). `init` only guesses: set `type` from the content (a parameter → `number`, a heading with points → `list`, …), mark emphasis with `{…}`, move `y` off faces and busy areas, and keep the text the user's (see rules).
 5. `huazi.py preview <dir> --ids …` (3–6 items, one of each type and side) renders the items on real frames into `preview/preview_<template>.png`. Several templates at once: `--template t1-light-band,t3-bold-type`. Show the sheet; get the style confirmed before rendering everything.
 6. `huazi.py render <dir>` (or `--ids` for some). Look at a frame of two or three MOVs before reporting.

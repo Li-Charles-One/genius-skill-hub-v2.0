@@ -204,7 +204,7 @@ def brand_vars(hex_: str) -> dict:
 
 
 def guess(o: dict, w: int, h: int) -> dict:
-    """An overlays.json entry (genius-footage) → a huazi item with a first-guess type; the agent refines it."""
+    """An overlays.json entry → a huazi item with a first-guess type; the agent refines it."""
     parts = [p.strip() for p in o["text"].split("/") if p.strip()]
     bx, by, bw, bh = o.get("box_px") or [w * .1, h * .4, w * .4, h * .15]
     cx = (bx + bw / 2) / w

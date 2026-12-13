@@ -7,7 +7,7 @@
   subs.py render <dir> [--no-burn] [--png]            SRT, ASS and a burned-in video
   subs.py --check
 
-ASR goes through the genius-voice skill; shots come from genius-footage (or ffmpeg scene cuts). Stdlib only, plus
+Imports existing ASR JSON; shots come from footage metadata or ffmpeg scene cuts. Stdlib only, plus
 ffmpeg/ffprobe; Pillow is needed only to burn in when ffmpeg has no `subtitles` filter.
 Failures print `Error [CODE]: ...` to stderr and exit with EXIT_CODES[CODE].
 """
@@ -17,8 +17,7 @@ import argparse, json, math, os, platform, re, shutil, subprocess, sys
 from collections import Counter
 from pathlib import Path
 
-EXIT_CODES = {"INPUT_NOT_FOUND": 3, "UNSUPPORTED_FORMAT": 4, "DEPENDENCY_MISSING": 5,
-              "PROVIDER_ERROR": 6, "TIMEOUT": 7}
+EXIT_CODES = {"INPUT_NOT_FOUND": 3, "UNSUPPORTED_FORMAT": 4, "DEPENDENCY_MISSING": 5, "TIMEOUT": 7}
 CJK = ("zh", "ja", "ko")
 LIMITS = {  # characters per line, characters per second (adult); Netflix Timed Text Style Guides
     "zh": {"line": 16, "cps": 9},
@@ -63,19 +62,6 @@ def ffmpeg(*args, timeout: int = 3600) -> subprocess.CompletedProcess:
     return run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], timeout)
 
 
-def sibling(name: str, rel: str) -> Path | None:
-    env = os.environ.get(f"GENIUS_{name.split('-')[-1].upper()}_DIR")
-    here = Path(__file__).resolve().parents[1]
-    cands = [Path(env)] if env else []
-    cands += [here.parent / name, Path(__file__).parents[1].parent / name,
-              Path.home() / ".claude/skills" / name, Path.home() / ".agents/skills" / name,
-              Path.home() / ".config/opencode/skills" / name]
-    for c in cands:
-        if (c / rel).exists():
-            return c / rel
-    return None
-
-
 # ---------- document ----------
 def load(dir_: str) -> dict:
     f = Path(dir_) / "subs.json"
@@ -95,7 +81,7 @@ def P(d: dict, rel: str) -> Path:
 
 
 def sound_project(dir_: Path) -> Path | None:
-    for name in ("sound.json", "dub.json"):  # genius-sound, genius-dub 1.x
+    for name in ("sound.json", "dub.json"):
         if (dir_ / name).exists():
             return dir_ / name
     return None
@@ -133,7 +119,7 @@ def video_of(d: dict) -> Path:
 
 
 def cuts(d: dict) -> list[int]:
-    """Shot starts: a footage brief next to the video or in a sound project, else genius-footage, else ffmpeg."""
+    """Read shot starts from footage metadata or detect them with ffmpeg."""
     v = video_of(d)
     for fj in (v.with_suffix(".footage.json"), P(d, "src/clip.footage.json")):
         if fj.exists():
@@ -141,13 +127,8 @@ def cuts(d: dict) -> list[int]:
     cache = P(d, "work/cuts.json")
     if cache.exists():
         return json.loads(cache.read_text())
-    m = sibling("genius-footage", "scripts/measure.py")
-    if m:
-        res = json.loads(run([sys.executable, m, v, "--output", "json"], 1800).stdout)["shots"]
-        out = sorted({s["first"] for s in res} - {0})
-    else:
-        p = run(["ffmpeg", "-hide_banner", "-i", v, "-vf", "select='gt(scene,0.25)',showinfo", "-f", "null", "-"], check=False)
-        out = sorted({round(float(t) * d["info"]["fps"]) for t in re.findall(r"pts_time:([\d.]+)", p.stderr)} - {0})
+    p = run(["ffmpeg", "-hide_banner", "-i", v, "-vf", "select='gt(scene,0.25)',showinfo", "-f", "null", "-"], check=False)
+    out = sorted({round(float(t) * d["info"]["fps"]) for t in re.findall(r"pts_time:([\d.]+)", p.stderr)} - {0})
     cache.parent.mkdir(parents=True, exist_ok=True); cache.write_text(json.dumps(out))
     return out
 
@@ -235,7 +216,7 @@ def cmd_from_sound(a) -> None:
     d = load(a.dir); fps = d["info"]["fps"]
     sp = sound_project(Path(a.project).expanduser() if a.project else Path(d["_dir"]))
     if not sp:
-        raise SubsError("INPUT_NOT_FOUND", "no sound.json / dub.json here (pass --project <genius-sound project>)")
+        raise SubsError("INPUT_NOT_FOUND", "no sound.json / dub.json here (pass --project <sound project>)")
     s = json.loads(sp.read_text(encoding="utf-8"))
     if abs(s["video"]["fps"] - fps) > 0.01:
         raise SubsError("UNSUPPORTED_FORMAT", f"frame rates differ: project {s['video']['fps']} vs video {fps}")
@@ -298,13 +279,9 @@ def chunk(seg: dict, lang: str, maxc: int) -> list[tuple[str, float, float]]:
 
 def cmd_from_asr(a) -> None:
     d = load(a.dir); fps = d["info"]["fps"]
-    vp = sibling("genius-voice", "scripts/voice.py")
-    if not vp:
-        raise SubsError("DEPENDENCY_MISSING", "genius-voice skill not found (set GENIUS_VOICE_DIR)")
-    out = P(d, "work/asr.json"); out.parent.mkdir(parents=True, exist_ok=True)
-    p = run([sys.executable, vp, "asr", video_of(d), "--language", a.language, "--output", "json", "--out", out], 1800, check=False)
-    if p.returncode != 0 or not out.exists():
-        raise SubsError("PROVIDER_ERROR", (p.stderr.strip().splitlines() or ["asr failed"])[-1])
+    out = P(d, "work/asr.json")
+    if not out.is_file():
+        raise SubsError("INPUT_NOT_FOUND", f"{out} not found (provide ASR JSON or use from-srt)")
     segs = json.loads(out.read_text(encoding="utf-8"))["segments"]
     raw = []
     for i, seg in enumerate(segs, 1):
@@ -466,8 +443,6 @@ def cmd_render(a) -> None:
 
 def selfcheck() -> None:
     res = {"ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe")}
-    vp = sibling("genius-voice", "scripts/voice.py"); res["genius_voice"] = str(vp) if vp else None
-    fp = sibling("genius-footage", "scripts/measure.py"); res["genius_footage"] = str(fp) if fp else None
     res["subtitles_filter"] = has_filter("subtitles") if res["ffmpeg"] else False
     try:
         import PIL  # noqa: F401
@@ -484,14 +459,15 @@ def selfcheck() -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="subs.py", description=__doc__.splitlines()[0])
-    ap.add_argument("--check", action="store_true", help="check ffmpeg, burn-in path, fonts, sibling skills")
+    ap.add_argument("--check", action="store_true", help="check ffmpeg, burn-in path and fonts")
     sp = ap.add_subparsers(dest="cmd")
     s = sp.add_parser("init"); s.add_argument("video"); s.add_argument("--dir"); s.add_argument("--title")
     s.add_argument("--layout", default="zh,en", help="languages top to bottom, e.g. zh,en or zh or en")
     s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_init)
-    s = sp.add_parser("from-sound"); s.add_argument("dir"); s.add_argument("--project", help="genius-sound project folder")
+    s = sp.add_parser("from-sound"); s.add_argument("dir"); s.add_argument("--project", help="folder containing sound.json or dub.json")
     s.set_defaults(fn=cmd_from_sound)
-    s = sp.add_parser("from-asr"); s.add_argument("dir"); s.add_argument("--language", default="auto", help="auto|zh|en")
+    s = sp.add_parser("from-asr", help="import existing work/asr.json"); s.add_argument("dir")
+    s.add_argument("--language", default="auto", help="auto|zh|en")
     s.set_defaults(fn=cmd_from_asr)
     s = sp.add_parser("from-srt"); s.add_argument("dir"); s.add_argument("srt"); s.add_argument("--lang", help="language of the SRT text")
     s.set_defaults(fn=cmd_from_srt)

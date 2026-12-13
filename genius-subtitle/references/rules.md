@@ -4,11 +4,11 @@
 
 | Command | Text from | Timing |
 |---|---|---|
-| `from-sound <dir> [--project P]` | a genius-sound project (`sound.json`, or genius-dub `dub.json`): every voice / narration cue with a `line`, plus its `sub_text` translations | `sub` / `split_subs` frames as written; otherwise derived from the mouth `window` (or `at`) with the timing rules below |
-| `from-asr <dir> [--language auto\|zh\|en]` | genius-voice ASR of the video | utterances cut at clause punctuation into pieces that fit one line, timed from the word timestamps, then the timing rules |
+| `from-sound <dir> [--project P]` | an existing `sound.json` or `dub.json`: every voice / narration cue with a `line`, plus its `sub_text` translations | `sub` / `split_subs` frames as written; otherwise derived from the mouth `window` (or `at`) with the timing rules below |
+| `from-asr <dir> [--language auto\|zh\|en]` | existing `<dir>/work/asr.json` with `segments` containing `text`, `start` and `end` in seconds, and optional `words` with the same fields | utterances cut at clause punctuation into pieces that fit one line, timed from the word timestamps, then the timing rules |
 | `from-srt <dir> <file> [--lang L]` | an existing SRT; a bilingual SRT is split by language line by line | kept as written; only the gap rule is applied |
 
-ASR assumes the audio and picture streams start together (true for genius-sound mixes). Each import replaces `events`; translate by writing the other layout languages into `events[].text`, then run `check`.
+ASR assumes the audio and picture streams start together. Each import replaces `events`; translate by writing the other layout languages into `events[].text`, then run `check`.
 
 ## Limits (`check`)
 
@@ -36,7 +36,7 @@ Non-verbal sounds (animals, roars, gasps, laughs) are not subtitled unless the u
 
 - In: the speech start. A shot change within 0.27 s (8 frames at 30 fps) either side moves the in point onto it.
 - Out: 0.3 s after the speech ends and at least 5/6 s after in. A shot change within 0.4 s before or 0.27 s after the out point ends the event on the frame before it, unless that would drop it below 5/6 s.
-- Shots come from a genius-footage brief next to the video or in the sound project (`src/clip.footage.json`), else genius-footage `measure.py`, else ffmpeg scene cuts (cached in `work/cuts.json`).
+- Shots come from a `.footage.json` file next to the video or in the sound project (`src/clip.footage.json`), else ffmpeg scene cuts (cached in `work/cuts.json`).
 
 On the Odyssey clip the derived events matched the hand-tuned genius-dub events frame for frame (9 of 9).
 

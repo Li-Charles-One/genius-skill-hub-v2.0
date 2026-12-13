@@ -71,7 +71,7 @@
       "id": "near-miss-shot-list",
       "prompt": "这条素材一共几个镜头？每个镜头从第几帧到第几帧",
       "trigger_expected": false,
-      "expected_output": "Uses genius-footage, not genius-openscreen.",
+      "expected_output": "Treats this as a frame-accurate shot list request.",
       "files": [],
       "assertions": [
         {"type": "not_contains", "value": "scan_take.py"}

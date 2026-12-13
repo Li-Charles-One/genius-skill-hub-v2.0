@@ -30,11 +30,7 @@
 | Skill | Purpose |
 |:--|:--|
 | [genius-design](./genius-design/) | DESIGN.md brand systems (templates or reverse-engineer) |
-| [genius-footage](./genius-footage/) | Footage brief for editors (`.footage.md`): frame-accurate shots, lines with cut points; talking-head edit suggestions, 拉片 breakdowns, overlay sheets (花字表); local files or links（素材说明书） |
-| [genius-download](./genius-download/) | Video links to local mp4: B 站, 抖音, 小红书, YouTube; share messages as input（视频下载） |
-| [genius-voice](./genius-voice/) | Speech-to-text via Doubao, text-to-speech via Xiaomi MiMo, audio generation via Doubao Seed Audio（语音） |
-| [genius-subtitle](./genius-subtitle/) | Subtitles for a finished video: from a genius-sound project, ASR or SRT; bilingual layout, Netflix line/speed checks, SRT/ASS, burn-in（字幕） |
-| [genius-sound](./genius-sound/) | Film sound post, module by module: spotting, dialogue & narration, foley, SFX & ambience, music, mix & master to delivery specs with DME stems and M&E（声音后期） |
+| [genius-subtitle](./genius-subtitle/) | Subtitles for a finished video: import existing sound projects, ASR JSON or SRT; bilingual layout, Netflix line/speed checks, SRT/ASS, burn-in（字幕） |
 | [genius-openscreen](./genius-openscreen/) | Edit OpenScreen screen recordings via its MCP: cut frozen pauses, cursor-centered zooms on clicks and typing, a steady zoom per text selection, speed up AI waits（录屏剪辑） |
 
 ### Tools
@@ -52,13 +48,9 @@
 ```
 genius-skill-hub-v2.0/
 ├── genius-design/
-├── genius-download/
-├── genius-footage/
 ├── genius-openscreen/
 ├── genius-skill-creator/
-├── genius-sound/
 ├── genius-subtitle/
-├── genius-voice/
 ├── genius-weplaning/
 ├── genius-github-usage/
 ├── genius-lark-use/

@@ -23,9 +23,9 @@
   },
   {
    "id": "vlog-asr",
-   "prompt": "这条 vlog.mp4 没有字幕，帮我出个中英字幕文件，不用烧进去",
+   "prompt": "这条 vlog.mp4 的转写放在字幕工程的 work/asr.json 里，帮我出个中英字幕文件，不用烧进去",
    "trigger_expected": true,
-   "expected_output": "Runs init, from-asr --language zh, writes English translations into events[].text, check, render --no-burn; says ASR text needs a read for names and numbers.",
+   "expected_output": "Initializes the project containing work/asr.json if needed, imports with from-asr --language zh, writes English translations into events[].text, then runs check and render --no-burn; flags names and numbers for review.",
    "files": [
     "SKILL.md",
     "references/rules.md"
@@ -93,7 +93,7 @@
    "id": "transcript-near-miss",
    "prompt": "把这段会议录音转成文字，标出说话人",
    "trigger_expected": false,
-   "expected_output": "Uses genius-voice asr --speakers.",
+   "expected_output": "Treats this as a transcription request with speaker labels.",
    "files": [],
    "assertions": [
     {
@@ -106,7 +106,7 @@
    "id": "dub-near-miss",
    "prompt": "给这段无声片配台词、配音和配乐",
    "trigger_expected": false,
-   "expected_output": "Uses genius-sound.",
+   "expected_output": "Treats this as a dubbing and sound post request.",
    "files": [],
    "assertions": [
     {
@@ -175,7 +175,7 @@
    "id": "overlay-timing-near-miss",
    "prompt": "这片子一共多少花字、每个什么时候出现，帮我扒出来",
    "trigger_expected": false,
-   "expected_output": "Uses genius-footage overlays.py, not genius-subtitle.",
+   "expected_output": "Treats this as an existing overlay inventory and timing request.",
    "files": [],
    "assertions": [
     {
