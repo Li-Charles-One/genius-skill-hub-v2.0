@@ -1,0 +1,4 @@
+interface:
+  display_name: "Genius Director Previs"
+  short_description: "拆解创意方案，设计人物与场景，用定妆参考生成情景分镜并逐轮审看"
+  default_prompt: "用 $genius-director-previs 拆解这份方案，完成视觉开发，用已定资产做虚拟实景试拍。先给我看每个情景的主画面，等我确认后再展开对应的情景分镜并检查连续性。"
