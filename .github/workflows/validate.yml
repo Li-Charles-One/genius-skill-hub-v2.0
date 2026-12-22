@@ -62,9 +62,6 @@ jobs:
             fi
           done
 
-      - name: Test Genius Design scripts
-        run: python -B genius-design/scripts/test_design_tools.py
-
       - name: Check WePlaning scripts syntax
         run: |
           find genius-weplaning/scripts -name '*.cjs' -print0 | xargs -0 -n1 node --check

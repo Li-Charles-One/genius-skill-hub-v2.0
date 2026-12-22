@@ -29,7 +29,6 @@
 
 | Skill | Purpose |
 |:--|:--|
-| [genius-design](./genius-design/) | DESIGN.md brand systems (templates or reverse-engineer) |
 | [genius-director-previs](./genius-director-previs/) | Director's previsualization, visual development and scene storyboards（导演创作预演） |
 | [genius-subtitle](./genius-subtitle/) | Subtitles for a finished video: import existing sound projects, ASR JSON or SRT; bilingual layout, Netflix line/speed checks, SRT/ASS, burn-in（字幕） |
 | [genius-openscreen](./genius-openscreen/) | Edit OpenScreen screen recordings via its MCP: cut frozen pauses, cursor-centered zooms on clicks and typing, a steady zoom per text selection, speed up AI waits（录屏剪辑） |
@@ -48,7 +47,6 @@
 
 ```
 genius-skill-hub-v2.0/
-├── genius-design/
 ├── genius-director-previs/
 ├── genius-openscreen/
 ├── genius-skill-creator/
