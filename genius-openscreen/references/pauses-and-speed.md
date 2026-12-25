@@ -40,6 +40,7 @@ On Windows, use `python` instead of `python3`.
 ## What counts as a pause
 
 - **Silent takes are common.** The take often has no voice: the mic is off and the audio sits around −90 dB. OpenScreen's transcript is then empty, so pauses must come from the picture and the cursor.
+- **Voiced takes & audio mix (`getAudioReport`, OpenScreen 2.4+).** When the take has speech or music, `getAudioReport` (`projectId`, optional `audioId`) measures the rendered mix's `integratedLufs`, `truePeakDbtp` and `silences` (≥ 0.5 s under −60 dBFS, mapped to ruler seconds). It takes about as long as an export and complements `scan_take.py` and `getTranscriptWords`; re-run it after trims or speed changes that shift time.
 - **Frozen picture.** ffmpeg `freezedetect` at n = −70 dB, d = 0.8 s, run at about half resolution.
   - −50 dB counts typing and streaming text as frozen, because changed text is a tiny part of the frame.
   - −80 dB is too strict: ticking UI counters split every freeze into pieces.

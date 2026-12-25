@@ -58,6 +58,18 @@
       ]
     },
     {
+      "id": "perception-check-v25",
+      "prompt": "刚剪完这条 OpenScreen 录屏，帮我用新版工具快速验收一遍整体节奏、切点有没有跳变，再放大看看缩放后小字清不清楚",
+      "trigger_expected": true,
+      "expected_output": "Uses getContactSheet on projectId for whole-film pacing and tight windows around cuts and zoom transitions, uses getFrames with region to inspect small UI text at full export resolution, falls back to getFrames alone if an older OpenScreen install lacks getContactSheet, and avoids using getBeforeAfter across trims or speed changes that shift ruler seconds.",
+      "files": ["SKILL.md", "references/zoom-keyframes.md"],
+      "assertions": [
+        {"type": "contains", "value": "getContactSheet"},
+        {"type": "contains", "value": "region"},
+        {"type": "contains", "value": "getFrames"}
+      ]
+    },
+    {
       "id": "near-miss-subtitles",
       "prompt": "给这条录屏加中英双语字幕并烧进画面",
       "trigger_expected": false,
