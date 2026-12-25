@@ -24,6 +24,7 @@
 | Skill | Purpose |
 |:--|:--|
 | [genius-weplaning](./genius-weplaning/) | Project memory lifecycle (`.agent-memory/`) |
+| [charles-multi-agent-dev](./charles-multi-agent-dev/) | Multi-agent collaborative development workflow: Fast / Standard / Long-Run / Extreme Refactor modes, deterministic snapshots, persistent wave ledger & run leases, Paseo v0.3 cockpit, and cross-family blind review |
 
 ### Creative / media
 
@@ -47,6 +48,7 @@
 
 ```
 genius-skill-hub-v2.0/
+├── charles-multi-agent-dev/
 ├── genius-director-previs/
 ├── genius-openscreen/
 ├── genius-skill-creator/

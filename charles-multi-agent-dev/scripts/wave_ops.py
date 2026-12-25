@@ -1,0 +1,1850 @@
+#!/usr/bin/env python3
+"""Deterministic snapshot, review-export, dirty-pack, and wave-ledger CLI for charles-multi-agent-dev.
+
+Cross-platform (macOS / Linux / Windows), pure Python 3 stdlib, zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def run_git(
+    repo: Path,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    full_env = os.environ.copy()
+    if env:
+        full_env.update(env)
+    kwargs: dict[str, Any] = {
+        "env": full_env,
+        "capture_output": True,
+        "text": text,
+        "check": check,
+    }
+    if text:
+        kwargs.update({"encoding": "utf-8", "errors": "replace"})
+    return subprocess.run(["git", "-C", str(repo), *args], **kwargs)
+
+
+def resolve_repo(repo_arg: str | None) -> Path:
+    base = Path(repo_arg).resolve() if repo_arg else Path.cwd().resolve()
+    res = run_git(base, ["rev-parse", "--show-toplevel"])
+    return Path(res.stdout.strip()).resolve()
+
+
+def git_common_dir(repo: Path) -> Path:
+    res = run_git(repo, ["rev-parse", "--git-common-dir"])
+    p = Path(res.stdout.strip())
+    return p if p.is_absolute() else (repo / p).resolve()
+
+
+def git_index_path(repo: Path) -> Path:
+    res = run_git(repo, ["rev-parse", "--git-path", "index"])
+    p = Path(res.stdout.strip())
+    return p if p.is_absolute() else (repo / p).resolve()
+
+
+def parse_porcelain(repo: Path) -> dict[str, list[str]]:
+    res = run_git(repo, ["status", "--porcelain=v1", "-z"], text=False)
+    entries = res.stdout.split(b"\0")
+    staged: list[str] = []
+    unstaged: list[str] = []
+    untracked: list[str] = []
+    i = 0
+    while i < len(entries):
+        raw = entries[i]
+        i += 1
+        if not raw:
+            continue
+        rec = raw.decode("utf-8", errors="replace")
+        if len(rec) < 4:
+            continue
+        x, y, path = rec[0], rec[1], rec[3:]
+        if x in ("R", "C") and i < len(entries):
+            i += 1  # skip orig path
+        if x == "?" and y == "?":
+            untracked.append(path)
+        else:
+            if x not in (" ", "?"):
+                staged.append(path)
+            if y not in (" ", "?"):
+                unstaged.append(path)
+    return {
+        "staged": sorted(set(staged)),
+        "unstaged": sorted(set(unstaged)),
+        "untracked": sorted(set(untracked)),
+    }
+
+
+def compute_snapshot(repo: Path) -> dict[str, Any]:
+    head_res = run_git(repo, ["rev-parse", "--verify", "HEAD"], check=False)
+    head = head_res.stdout.strip() if head_res.returncode == 0 else None
+    branch_res = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    branch = branch_res.stdout.strip() if branch_res.returncode == 0 else None
+
+    staged_tree_res = run_git(repo, ["write-tree"], check=False)
+    staged_tree = staged_tree_res.stdout.strip() if staged_tree_res.returncode == 0 else None
+
+    real_index = git_index_path(repo)
+    fd, tmp_name = tempfile.mkstemp(prefix="wave_ops_idx_")
+    os.close(fd)
+    tmp_index = Path(tmp_name)
+    try:
+        if real_index.exists():
+            shutil.copy2(real_index, tmp_index)
+        else:
+            tmp_index.unlink(missing_ok=True)
+        idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
+        run_git(repo, ["add", "-A"], env=idx_env)
+        tree = run_git(repo, ["write-tree"], env=idx_env).stdout.strip()
+    finally:
+        tmp_index.unlink(missing_ok=True)
+
+    files = parse_porcelain(repo)
+    dirty = bool(files["staged"] or files["unstaged"] or files["untracked"])
+    return {
+        "ok": True,
+        "repo": str(repo),
+        "branch": branch,
+        "head": head,
+        "tree": tree,
+        "stagedTree": staged_tree,
+        "dirty": dirty,
+        "files": files,
+        "capturedAt": utc_now(),
+    }
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    snap = compute_snapshot(repo)
+    print(json.dumps(snap, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    snap = compute_snapshot(repo)
+    expected = args.expected_tree.strip()
+    worktree_match = snap["tree"] == expected
+    staged_match = (snap["stagedTree"] == expected) if args.check_staged else True
+
+    drift_files: list[str] = []
+    if not worktree_match:
+        diff_res = run_git(repo, ["diff", "--name-status", expected, snap["tree"]], check=False)
+        if diff_res.returncode == 0:
+            drift_files = [line for line in diff_res.stdout.splitlines() if line.strip()]
+
+    staged_drift: list[str] = []
+    if args.check_staged and not staged_match and snap["stagedTree"]:
+        diff_res = run_git(repo, ["diff", "--name-status", snap["stagedTree"], expected], check=False)
+        if diff_res.returncode == 0:
+            staged_drift = [line for line in diff_res.stdout.splitlines() if line.strip()]
+
+    ok = worktree_match and staged_match
+    payload = {
+        "ok": ok,
+        "expectedTree": expected,
+        "actualTree": snap["tree"],
+        "stagedTree": snap["stagedTree"],
+        "worktreeMatch": worktree_match,
+        "stagedMatch": staged_match,
+        "driftFiles": drift_files,
+        "stagedDriftFiles": staged_drift,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if ok else 2
+
+
+def _rmtree_force(target: Path) -> None:
+    def _on_exc(func: Any, path: str, _exc: Any) -> None:
+        try:
+            if not os.path.islink(path):
+                os.chmod(path, stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
+        except OSError:
+            pass
+        func(path)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_on_exc)
+    else:
+        shutil.rmtree(target, onerror=_on_exc)
+
+
+def _make_readonly(root: Path) -> None:
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                mode = fpath.stat().st_mode
+                fpath.chmod(mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
+            except OSError:
+                pass
+
+
+def _safe_extract_tar(tar_bytes: bytes, target_dir: Path) -> None:
+    target_resolved = target_dir.resolve()
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            dest = (target_resolved / member.name).resolve()
+            if target_resolved not in dest.parents and dest != target_resolved:
+                raise ValueError(f"Unsafe archive path: {member.name}")
+            if member.issym() or member.islnk():
+                link_base = dest.parent if member.issym() else target_resolved
+                link_target = (
+                    Path(member.linkname).resolve()
+                    if os.path.isabs(member.linkname)
+                    else (link_base / member.linkname).resolve()
+                )
+                if target_resolved not in link_target.parents and link_target != target_resolved:
+                    raise ValueError(f"Unsafe archive link target: {member.name} -> {member.linkname}")
+        extract_kwargs: dict[str, Any] = {}
+        if sys.version_info >= (3, 12):
+            extract_kwargs["filter"] = "data"
+        tf.extractall(target_resolved, **extract_kwargs)
+
+
+def cmd_export_review(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    snap = compute_snapshot(repo)
+    to_tree = args.to_tree.strip() if args.to_tree else snap["tree"]
+    from_ref = args.from_tree.strip() if args.from_tree else (args.baseline or snap["head"])
+    if not from_ref:
+        # Empty tree hash for repos with no initial commit
+        from_ref = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+    name_status = run_git(repo, ["diff", "--name-status", from_ref, to_tree]).stdout.strip()
+    stat_text = run_git(repo, ["diff", "--stat", from_ref, to_tree]).stdout.strip()
+    diff_text = run_git(repo, ["diff", "--binary", from_ref, to_tree]).stdout
+
+    max_bytes = args.max_bytes
+    if max_bytes < 0:
+        raise ValueError("--max-bytes must be non-negative")
+    encoded = diff_text.encode("utf-8", errors="replace")
+    truncated = False
+    files_by_size: list[dict[str, Any]] = []
+    if max_bytes and len(encoded) > max_bytes:
+        names_raw = run_git(
+            repo,
+            ["-c", "core.quotePath=false", "diff", "--name-only", "-z", from_ref, to_tree],
+            text=False,
+        ).stdout
+        paths = [item.decode("utf-8", errors="replace") for item in names_raw.split(b"\0") if item]
+        chunks = [chunk for chunk in re.split(r"(?m)^(?=diff --git )", diff_text) if chunk]
+        for index, chunk in enumerate(chunks):
+            rel = paths[index] if index < len(paths) else f"(diff-{index + 1})"
+            files_by_size.append({"path": rel, "bytes": len(chunk.encode("utf-8", errors="replace"))})
+        files_by_size.sort(key=lambda item: (-item["bytes"], item["path"]))
+        if not getattr(args, "allow_truncate", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "diff exceeds --max-bytes; pass --allow-truncate to truncate",
+                        "maxBytes": max_bytes,
+                        "actualBytes": len(encoded),
+                        "filesBySize": files_by_size,
+                        "truncated": False,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 3
+        truncated = True
+        diff_text = encoded[:max_bytes].decode("utf-8", errors="ignore") + "\n\n... [TRUNCATED BY --max-bytes] ...\n"
+
+    bundle = (
+        f"# Review Changeset ({'delta' if args.from_tree else 'full'})\n"
+        f"- from: {from_ref}\n"
+        f"- toTree: {to_tree}\n"
+        f"- truncated: {str(truncated).lower()}\n\n"
+        f"## Files (--name-status)\n```text\n{name_status or '(no changes)'}\n```\n\n"
+        f"## Summary (--stat)\n```text\n{stat_text or '(no changes)'}\n```\n\n"
+        f"## Patch\n```diff\n{diff_text}\n```\n"
+    )
+
+    if args.out:
+        out_path = Path(args.out).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(bundle, encoding="utf-8")
+
+    readonly_dir = None
+    if args.readonly_snapshot:
+        target = Path(args.readonly_snapshot).resolve()
+        if target.exists():
+            _rmtree_force(target)
+        target.mkdir(parents=True, exist_ok=True)
+        tar_res = run_git(repo, ["archive", "--format=tar", to_tree], text=False)
+        _safe_extract_tar(tar_res.stdout, target)
+        _make_readonly(target)
+        readonly_dir = str(target)
+
+    meta = {
+        "ok": True,
+        "from": from_ref,
+        "toTree": to_tree,
+        "fileCount": len([l for l in name_status.splitlines() if l.strip()]),
+        "totalBytes": len(encoded),
+        "truncated": truncated,
+        "filesBySize": files_by_size,
+        "out": str(Path(args.out).resolve()) if args.out else None,
+        "readonlySnapshot": readonly_dir,
+    }
+    if args.out or args.readonly_snapshot:
+        print(json.dumps(meta, ensure_ascii=False, indent=2))
+    else:
+        print(bundle)
+    return 0
+
+
+def cmd_dirty_pack(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    snap = compute_snapshot(repo)
+    if not snap["dirty"]:
+        print(json.dumps({"ok": True, "dirty": False, "message": "Working tree is clean."}, ensure_ascii=False, indent=2))
+        return 0
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base = snap["head"] or "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    patch_text = run_git(repo, ["diff", "--binary", base, snap["tree"]]).stdout
+    patch_file = out_dir / "wip.patch"
+    patch_file.write_text(patch_text, encoding="utf-8")
+    manifest = {
+        "ok": True,
+        "dirty": True,
+        "repo": str(repo),
+        "branch": snap["branch"],
+        "head": snap["head"],
+        "wipTree": snap["tree"],
+        "files": snap["files"],
+        "patchFile": str(patch_file),
+        "applyHint": f"git -C <worktree> apply --3way '{patch_file}'",
+        "capturedAt": snap["capturedAt"],
+    }
+    manifest_file = out_dir / "manifest.json"
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+def default_ledger_path(repo: Path) -> Path:
+    return git_common_dir(repo) / "wave-cockpit-ledger.json"
+
+
+@contextlib.contextmanager
+def _ledger_lock(ledger_path: Path, timeout_sec: float = 10.0, stale_sec: float = 60.0):
+    """Acquire a portable exclusive sidecar lock and always release it."""
+    lock_path = ledger_path.with_name(ledger_path.name + ".lock")
+    deadline = time.monotonic() + timeout_sec
+    delay = 0.02
+    my_token = uuid.uuid4().hex
+    acquired = False
+
+    def pid_alive(pid: Any) -> bool:
+        try:
+            parsed = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if parsed <= 0:
+            return False
+        try:
+            os.kill(parsed, 0)
+            return True
+        except PermissionError:
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+    def reclaim_stale() -> bool:
+        reclaim_gate = lock_path.with_suffix(".reclaim")
+        gate_token = uuid.uuid4().hex
+        try:
+            gate_fd = os.open(reclaim_gate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                gate_payload = json.dumps({"token": gate_token, "pid": os.getpid(), "at": utc_now()})
+                os.write(gate_fd, gate_payload.encode("utf-8"))
+            finally:
+                os.close(gate_fd)
+        except (FileExistsError, PermissionError):
+            try:
+                gate_stat = reclaim_gate.stat()
+                gate_age = max(0.0, time.time() - gate_stat.st_mtime)
+                try:
+                    gate_rec = json.loads(reclaim_gate.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    gate_rec = {}
+                gate_pid = gate_rec.get("pid") if isinstance(gate_rec, dict) else None
+                gate_dead = (gate_pid is not None and not pid_alive(gate_pid) and gate_age > 2.0) or (
+                    gate_pid is None and gate_age > 10.0
+                )
+                if gate_dead:
+                    stale_gate = reclaim_gate.with_name(f".{reclaim_gate.name}.stale.{uuid.uuid4().hex}")
+                    try:
+                        os.replace(reclaim_gate, stale_gate)
+                        stale_gate.unlink(missing_ok=True)
+                    except (FileNotFoundError, PermissionError, OSError):
+                        pass
+            except OSError:
+                pass
+            return False
+        try:
+            if not lock_path.exists():
+                return False
+            stat_result = lock_path.stat()
+            age = max(0.0, time.time() - stat_result.st_mtime)
+            try:
+                record = json.loads(lock_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                record = {}
+            pid = record.get("pid") if isinstance(record, dict) else None
+            if pid is not None:
+                if pid_alive(pid) or age <= 2.0:
+                    return False
+            elif age <= stale_sec:
+                return False
+            stale_tmp = lock_path.with_name(f".{lock_path.name}.stale.{uuid.uuid4().hex}")
+            try:
+                os.replace(lock_path, stale_tmp)
+            except (FileNotFoundError, PermissionError):
+                return False
+            try:
+                stale_tmp.unlink(missing_ok=True)
+            except (FileNotFoundError, PermissionError):
+                pass
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            try:
+                gate_rec = json.loads(reclaim_gate.read_text(encoding="utf-8"))
+                if isinstance(gate_rec, dict) and gate_rec.get("token") == gate_token:
+                    reclaim_gate.unlink(missing_ok=True)
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError, OSError):
+                pass
+
+    while time.monotonic() < deadline:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                payload = json.dumps({"token": my_token, "pid": os.getpid(), "at": utc_now()})
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            if reclaim_stale():
+                continue
+            time.sleep(delay)
+            delay = min(delay * 1.7, 0.25)
+        except PermissionError:
+            time.sleep(delay)
+            delay = min(delay * 1.7, 0.25)
+    if not acquired:
+        raise TimeoutError(f"Timed out acquiring ledger lock {lock_path}")
+    try:
+        yield lock_path
+    finally:
+        for attempt in range(5):
+            try:
+                record = json.loads(lock_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("token") == my_token:
+                    lock_path.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    break
+                time.sleep(0.02 * (attempt + 1))
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                break
+
+
+def _default_health() -> dict[str, Any]:
+    return {
+        "lastSyncAt": None,
+        "lastHeartbeatAt": None,
+        "staleAfterSec": 1800,
+        "gitError": None,
+        "ledgerError": None,
+        "source": "cli",
+    }
+
+
+def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
+    """Upgrade v1 data in memory while preserving all existing values."""
+    data.setdefault("schemaVersion", 2)
+    data["schemaVersion"] = 2
+    data["ownerWorkspaceId"] = (data.get("ownerWorkspaceId") or "").strip() or None
+    data.setdefault("revision", 0)
+    data.setdefault("activeRun", None)
+    data.setdefault("runHistory", [])
+    health = data.setdefault("health", {})
+    for key, value in _default_health().items():
+        health.setdefault(key, value)
+    for wave in data.setdefault("waves", []):
+        wave.setdefault("lastVerifiedTree", None)
+        wave.setdefault("lastVerifiedCmd", None)
+        wave.setdefault("lastVerifiedExitCode", None)
+        wave.setdefault("pushed", None)
+        wave.setdefault("deadlineAt", None)
+    data.setdefault("checkpoints", [])
+    return data
+
+
+def load_ledger(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"Ledger not found at {path}. Run 'ledger init' first.")
+    return _normalize_ledger(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _save_ledger_unlocked(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _normalize_ledger(data)
+    data["revision"] = int(data.get("revision", 0)) + 1
+    data["updatedAt"] = utc_now()
+    _write_json_atomic(path, data)
+
+
+def save_ledger(path: Path, data: dict[str, Any]) -> None:
+    with _ledger_lock(path):
+        _save_ledger_unlocked(path, data)
+
+
+def _lockfile_digest(repo: Path) -> str:
+    names = ("Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "poetry.lock", "uv.lock")
+    digest = hashlib.sha256()
+    found = False
+    for name in names:
+        path = repo / name
+        if path.is_file():
+            found = True
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+    return digest.hexdigest() if found else hashlib.sha256(b"").hexdigest()
+
+
+def _verify_cache_path(repo: Path) -> Path:
+    return git_common_dir(repo) / "wave-cockpit-verify-cache.json"
+
+
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_name = tmp.name
+            tmp.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+
+
+def _run_verification(repo: Path, command: str, tree: str, no_cache: bool) -> dict[str, Any]:
+    cache_path = _verify_cache_path(repo)
+    key = hashlib.sha256(f"{tree}|{command}|{_lockfile_digest(repo)}".encode("utf-8")).hexdigest()
+    with _ledger_lock(cache_path):
+        cache: dict[str, Any] = {}
+        if cache_path.exists():
+            try:
+                cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cache = {}
+        entries = cache.setdefault("entries", {})
+        if not no_cache and isinstance(entries.get(key), dict) and entries[key].get("exitCode") == 0:
+            hit = dict(entries[key])
+            hit["cached"] = True
+            hit["cacheKey"] = key
+            return hit
+    started = time.monotonic()
+    proc = subprocess.run(
+        command,
+        shell=True,
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    duration_ms = int((time.monotonic() - started) * 1000)
+    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    result = {
+        "cached": False,
+        "cacheKey": key,
+        "exitCode": proc.returncode,
+        "durationMs": duration_ms,
+        "summary": combined[-400:],
+        "command": command,
+    }
+    if proc.returncode == 0:
+        with _ledger_lock(cache_path):
+            cache = {}
+            if cache_path.exists():
+                try:
+                    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    cache = {}
+            cache.setdefault("entries", {})[key] = result
+            _write_json_atomic(cache_path, cache)
+    else:
+        with _ledger_lock(cache_path):
+            cache = {}
+            if cache_path.exists():
+                try:
+                    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    cache = {}
+            entries = cache.setdefault("entries", {})
+            if key in entries:
+                del entries[key]
+                _write_json_atomic(cache_path, cache)
+    return result
+
+
+def _parse_csv(val: str | None) -> list[str] | None:
+    if val is None:
+        return None
+    return [item.strip() for item in val.split(",") if item.strip()]
+
+
+def _parse_bool(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    low = val.strip().lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid boolean: {val}")
+
+
+def compute_git_delivery(repo: Path) -> dict[str, Any]:
+    try:
+        snap = compute_snapshot(repo)
+        files = snap["files"]
+        uncommitted_count = len(set(files["staged"]) | set(files["unstaged"]) | set(files["untracked"]))
+        upstream_res = run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], check=False)
+        upstream = upstream_res.stdout.strip() if upstream_res.returncode == 0 else None
+        unpushed: int | None = None
+        pushed: bool | None = None
+        if upstream:
+            cnt_res = run_git(repo, ["rev-list", "--count", f"{upstream}..HEAD"], check=False)
+            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                unpushed = int(cnt_res.stdout.strip())
+                pushed = unpushed == 0
+        return {
+            "dirty": snap["dirty"],
+            "uncommittedCount": uncommitted_count,
+            "unpushedCommits": unpushed,
+            "pushed": pushed,
+            "upstream": upstream,
+            "error": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "dirty": None,
+            "uncommittedCount": None,
+            "unpushedCommits": None,
+            "pushed": None,
+            "upstream": None,
+            "error": str(exc),
+        }
+
+
+def _find_wave(data: dict[str, Any], wave_id: str) -> dict[str, Any]:
+    wave = next((w for w in data.setdefault("waves", []) if w.get("id") == wave_id), None)
+    if wave is None:
+        raise ValueError(f"Wave '{wave_id}' not found in ledger.")
+    return wave
+
+
+def _set_health(data: dict[str, Any], *, heartbeat: bool = False) -> None:
+    now = utc_now()
+    health = data.setdefault("health", _default_health())
+    health["lastSyncAt"] = now
+    if heartbeat:
+        health["lastHeartbeatAt"] = now
+
+
+def _derive_repo_from_ledger_path(ledger_path: Path) -> Path | None:
+    file_path = ledger_path.resolve()
+    git_dir = next((parent for parent in (file_path.parent, *file_path.parents) if parent.name == ".git"), None)
+    if not git_dir:
+        return None
+    relative_parts = file_path.relative_to(git_dir).parts
+    if len(relative_parts) >= 3 and relative_parts[0] == "worktrees":
+        worktree_git_dir = git_dir / "worktrees" / relative_parts[1]
+        try:
+            gitdir_value = (worktree_git_dir / "gitdir").read_text(encoding="utf-8").strip()
+            if not gitdir_value:
+                raise ValueError("empty gitdir")
+            gitdir_path = Path(gitdir_value)
+            if not gitdir_path.is_absolute():
+                gitdir_path = worktree_git_dir / gitdir_path
+            return gitdir_path.resolve().parent
+        except (OSError, UnicodeError, ValueError):
+            return git_dir.parent.resolve()
+    return git_dir.parent.resolve()
+
+
+def _resolve_target_repo(
+    repo_arg: str | None,
+    file_arg: str | None,
+    ledger_path: Path,
+    *,
+    allow_fallback_path: bool = False,
+) -> Path:
+    if repo_arg:
+        try:
+            return resolve_repo(repo_arg)
+        except (OSError, subprocess.CalledProcessError):
+            if allow_fallback_path:
+                return Path(repo_arg).resolve()
+            raise
+    if file_arg:
+        derived = _derive_repo_from_ledger_path(ledger_path)
+        if derived is not None:
+            if allow_fallback_path:
+                return derived
+            return resolve_repo(str(derived))
+        try:
+            return resolve_repo(str(ledger_path.parent))
+        except (OSError, subprocess.CalledProcessError):
+            if allow_fallback_path:
+                try:
+                    return resolve_repo(None)
+                except (OSError, subprocess.CalledProcessError):
+                    return Path.cwd().resolve()
+            return resolve_repo(None)
+    return resolve_repo(None)
+
+
+def _archive_run(data: dict[str, Any], run_entry: dict[str, Any]) -> None:
+    history = data.setdefault("runHistory", [])
+    run_id = run_entry.get("runId")
+    if not any(item.get("runId") == run_id for item in history):
+        history.append(dict(run_entry))
+
+
+def cmd_ledger(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo) if not args.file else None
+    ledger_path = Path(args.file).resolve() if args.file else default_ledger_path(repo)  # type: ignore[arg-type]
+
+    if args.ledger_action == "init":
+        old_revision = 0
+        if ledger_path.exists() and not getattr(args, "force", False):
+            raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
+        if ledger_path.exists():
+            try:
+                old_revision = int(load_ledger(ledger_path).get("revision", 0))
+            except (OSError, ValueError, json.JSONDecodeError):
+                old_revision = 0
+        snap = compute_snapshot(resolve_repo(args.repo)) if args.repo or not args.file else {}
+        data: dict[str, Any] = {
+            "schemaVersion": 2,
+            "ownerWorkspaceId": (getattr(args, "workspace_id", None) or "").strip() or None,
+            "revision": old_revision,
+            "project": args.project or (Path(snap["repo"]).name if snap.get("repo") else ""),
+            "goal": args.goal,
+            "mode": args.mode,
+            "branch": args.branch or snap.get("branch"),
+            "baselineSha": args.baseline_sha or snap.get("head"),
+            "stage": args.stage,
+            "status": "scouting",
+            "orchestrator": {
+                "agentId": args.orchestrator_id,
+                "contextUsedTokens": 0,
+                "contextLimitTokens": args.context_limit,
+                "handoffCount": 0,
+            },
+            "waves": [],
+            "checkpoints": [],
+            "activeRun": None,
+            "runHistory": [],
+            "health": _default_health(),
+            "createdAt": utc_now(),
+            "updatedAt": utc_now(),
+        }
+        with _ledger_lock(ledger_path):
+            if ledger_path.exists() and not getattr(args, "force", False):
+                raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
+            if ledger_path.exists():
+                try:
+                    data["revision"] = int(load_ledger(ledger_path).get("revision", 0))
+                except (OSError, ValueError, json.JSONDecodeError):
+                    data["revision"] = 0
+            _save_ledger_unlocked(ledger_path, data)
+        print(json.dumps({"ok": True, "ledgerPath": str(ledger_path), "ledger": data}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.ledger_action in ("status", "emit-paseo-metadata"):
+        data = load_ledger(ledger_path)
+        if args.ledger_action == "status":
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        target_repo = (
+            _resolve_target_repo(args.repo, args.file, ledger_path, allow_fallback_path=True)
+            if (args.repo or args.file)
+            else repo
+        )
+        git_info = compute_git_delivery(target_repo)
+        health = dict(data.get("health", _default_health()))
+        health["gitError"] = git_info.get("error")
+        compact = {
+            "schemaVersion": 2,
+            "ownerWorkspaceId": data.get("ownerWorkspaceId"),
+            "ledgerPath": str(ledger_path),
+            "repoPath": str(target_repo),
+            "revision": data.get("revision", 0),
+            "project": data.get("project"),
+            "goal": data.get("goal"),
+            "mode": data.get("mode"),
+            "branch": data.get("branch"),
+            "baselineSha": data.get("baselineSha"),
+            "stage": data.get("stage"),
+            "status": data.get("status"),
+            "updatedAt": data.get("updatedAt"),
+            "activeRun": data.get("activeRun"),
+            "health": health,
+            "git": git_info,
+            "orchestrator": data.get("orchestrator", {}),
+            "waves": data.get("waves", []),
+            "checkpoints": data.get("checkpoints", [])[-8:],
+        }
+        print(json.dumps({"waveCockpit": compact}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.ledger_action == "checkpoint":
+        target_repo = (
+            _resolve_target_repo(args.repo, args.file, ledger_path, allow_fallback_path=False)
+            if (args.repo or args.file)
+            else repo
+        )
+        with _ledger_lock(ledger_path):
+            initial = load_ledger(ledger_path)
+            _find_wave(initial, args.wave_id)
+        snap = compute_snapshot(target_repo)
+        verified_cmd = getattr(args, "run", None) or args.verified_cmd
+        result: dict[str, Any] | None = None
+        if getattr(args, "run", None):
+            result = _run_verification(target_repo, args.run, snap["tree"], getattr(args, "no_cache", False))
+        cp: dict[str, Any] = {
+            "at": utc_now(), "waveId": args.wave_id, "tree": snap["tree"], "head": snap["head"],
+            "dirty": snap["dirty"], "verifiedCmd": verified_cmd, "note": args.note,
+        }
+        if result is not None:
+            cp.update({"exitCode": result["exitCode"], "durationMs": result["durationMs"], "summary": result["summary"], "cached": result["cached"], "cacheKey": result["cacheKey"]})
+        with _ledger_lock(ledger_path):
+            data = load_ledger(ledger_path)
+            data.setdefault("checkpoints", []).append(cp)
+            wave = _find_wave(data, args.wave_id)
+            if verified_cmd is not None:
+                wave["lastVerifiedTree"] = snap["tree"]
+                wave["lastVerifiedCmd"] = verified_cmd
+                wave["lastVerifiedExitCode"] = result["exitCode"] if result is not None else None
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+        print(json.dumps({"ok": result is None or result["exitCode"] == 0, "checkpoint": cp}, ensure_ascii=False, indent=2))
+        if result is not None and result["exitCode"] != 0:
+            return int(result["exitCode"] or 1)
+        return 0
+
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+
+        if args.ledger_action == "set-state":
+            allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
+            if args.status is not None and args.status not in allowed:
+                raise ValueError(f"Invalid ledger status: {args.status}")
+            if args.stage is not None:
+                data["stage"] = args.stage
+            if args.status is not None:
+                data["status"] = args.status
+            workspace_id = (getattr(args, "workspace_id", None) or "").strip() or None
+            if workspace_id:
+                data["ownerWorkspaceId"] = workspace_id
+            orch = data.setdefault("orchestrator", {})
+            if args.orchestrator_id is not None:
+                orch["agentId"] = args.orchestrator_id
+            if args.context_used is not None:
+                orch["contextUsedTokens"] = args.context_used
+            if args.context_limit is not None:
+                orch["contextLimitTokens"] = args.context_limit
+            if args.handoff_inc:
+                orch["handoffCount"] = int(orch.get("handoffCount", 0)) + 1
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "ledgerPath": str(ledger_path), "stage": data["stage"], "status": data["status"]}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.ledger_action == "upsert-wave":
+            allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
+            if args.status is not None and args.status not in allowed:
+                raise ValueError(f"Invalid wave status: {args.status}")
+            waves: list[dict[str, Any]] = data.setdefault("waves", [])
+            wave = next((w for w in waves if w.get("id") == args.wave_id), None)
+            if wave is None:
+                wave = {
+                    "id": args.wave_id, "title": args.title or args.wave_id, "status": "pending",
+                    "dependsOn": [], "requirements": [], "worktree": None, "branch": data.get("branch"),
+                    "workspaceId": None, "execAgentId": None, "model": None, "reviewTier": "single",
+                    "reviewRationale": None, "snapshotTreeB": None, "snapshotVerified": False,
+                    "repairCount": 0, "deltaReviewCount": 0,
+                    "findings": {"p0": 0, "p1": 0, "p2": 0, "p3Dropped": 0}, "reviewers": [],
+                    "commitSha": None, "metrics": None, "nextAction": None,
+                    "lastVerifiedTree": None, "lastVerifiedCmd": None, "lastVerifiedExitCode": None,
+                    "pushed": None, "deadlineAt": None,
+                }
+                waves.append(wave)
+            simple_fields = {
+                "title": args.title, "status": args.status, "worktree": args.worktree, "branch": args.branch,
+                "workspaceId": args.workspace_id, "execAgentId": args.exec_agent_id, "model": args.model,
+                "reviewTier": args.review_tier, "reviewRationale": args.review_rationale, "snapshotTreeB": args.snapshot_tree,
+                "repairCount": args.repair_count, "deltaReviewCount": args.delta_review_count, "commitSha": args.commit_sha,
+                "metrics": args.metrics, "nextAction": args.next_action, "deadlineAt": getattr(args, "deadline_at", None),
+            }
+            for key, val in simple_fields.items():
+                if val is not None:
+                    wave[key] = val
+            pushed = _parse_bool(getattr(args, "pushed", None))
+            if pushed is not None:
+                wave["pushed"] = pushed
+            deps = _parse_csv(args.depends_on)
+            if deps is not None:
+                wave["dependsOn"] = deps
+            reqs = _parse_csv(args.requirements)
+            if reqs is not None:
+                wave["requirements"] = reqs
+            sv = _parse_bool(args.snapshot_verified)
+            if sv is not None:
+                wave["snapshotVerified"] = sv
+            findings = wave.setdefault("findings", {"p0": 0, "p1": 0, "p2": 0, "p3Dropped": 0})
+            for key, val in (("p0", args.p0), ("p1", args.p1), ("p2", args.p2), ("p3Dropped", args.p3_dropped)):
+                if val is not None:
+                    findings[key] = val
+            wave["updatedAt"] = utc_now()
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "wave": wave}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.ledger_action == "add-reviewer":
+            wave = _find_wave(data, args.wave_id)
+            reviewers: list[dict[str, Any]] = wave.setdefault("reviewers", [])
+            entry = next((r for r in reviewers if r.get("agentId") == args.agent_id), None)
+            if entry is None:
+                entry = {"agentId": args.agent_id, "model": args.model, "status": args.status, "verdict": args.verdict}
+                reviewers.append(entry)
+            else:
+                if args.model:
+                    entry["model"] = args.model
+                if args.status:
+                    entry["status"] = args.status
+                if args.verdict is not None:
+                    entry["verdict"] = args.verdict
+            entry["updatedAt"] = utc_now()
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "waveId": args.wave_id, "reviewer": entry}, ensure_ascii=False, indent=2))
+            return 0
+
+        raise ValueError(f"Unknown ledger action: {args.ledger_action}")
+
+
+def _parse_iso(value: str | None) -> dt.datetime | None:
+    if not value:
+        return None
+    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.file:
+        ledger_path = Path(args.file).resolve()
+        repo = _resolve_target_repo(args.repo, args.file, ledger_path, allow_fallback_path=False)
+    else:
+        repo = resolve_repo(args.repo)
+        ledger_path = default_ledger_path(repo)
+    action = args.run_action
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        now = dt.datetime.now(dt.timezone.utc)
+        if action == "start":
+            agent_id = (args.agent_id or "").strip()
+            if not agent_id:
+                raise ValueError("--agent-id must be non-empty")
+            wave = _find_wave(data, args.wave_id)
+            history = data.setdefault("runHistory", [])
+            active = data.get("activeRun")
+            if isinstance(active, dict) and active.get("state") == "running":
+                if not getattr(args, "force", False):
+                    raise RuntimeError("An active running lease already exists. Pass --force to supersede it.")
+                superseded = dict(active)
+                superseded["state"] = "superseded"
+                superseded["endedAt"] = utc_now()
+                superseded["lastError"] = "superseded by a forced run start"
+                _archive_run(data, superseded)
+            elif isinstance(active, dict) and active.get("state") == "timed_out":
+                if not active.get("endedAt"):
+                    active["endedAt"] = utc_now()
+                _archive_run(data, active)
+            prior = [int(r.get("attempt", 0)) for r in history if r.get("waveId") == args.wave_id]
+            if isinstance(active, dict) and active.get("waveId") == args.wave_id:
+                prior.append(int(active.get("attempt", 0)))
+            attempt = max(prior, default=0) + 1
+            snap = compute_snapshot(repo)
+            deadline = now + dt.timedelta(seconds=args.timeout_sec)
+            run = {
+                "runId": uuid.uuid4().hex, "waveId": args.wave_id, "attempt": attempt,
+                "agentId": agent_id, "workspaceId": args.workspace_id, "startTree": snap["tree"],
+                "deadlineAt": deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                "lastHeartbeatAt": utc_now(), "state": "running", "lastError": None,
+            }
+            data["activeRun"] = run
+            wave["status"] = "executing"
+            if args.next_action is not None:
+                wave["nextAction"] = args.next_action
+            _set_health(data, heartbeat=True)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "activeRun": run}, ensure_ascii=False, indent=2))
+            return 0
+
+        active = data.get("activeRun")
+        if not isinstance(active, dict):
+            raise RuntimeError("No active run in ledger.")
+        if args.run_id and active.get("runId") != args.run_id:
+            raise RuntimeError(f"Run '{args.run_id}' is not active.")
+        if action == "heartbeat":
+            if active.get("state") != "running":
+                raise RuntimeError("Cannot heartbeat a non-running lease.")
+            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
+            wave = _find_wave(data, active["waveId"])
+            if expired:
+                active["state"] = "timed_out"
+                active["endedAt"] = active.get("endedAt") or utc_now()
+                active["lastError"] = "run deadline exceeded"
+                if wave.get("status") not in {"committed", "done"}:
+                    wave["status"] = "blocked"
+                _archive_run(data, active)
+            else:
+                active["lastHeartbeatAt"] = utc_now()
+                if args.note is not None:
+                    wave["nextAction"] = args.note
+            _set_health(data, heartbeat=not expired)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "expired": expired, "activeRun": active}, ensure_ascii=False, indent=2))
+            return 2 if expired else 0
+        if action == "stop":
+            if active.get("state") != "running":
+                raise RuntimeError("Cannot stop a non-running lease.")
+            active["state"] = args.state
+            active["lastError"] = args.error
+            active["endedAt"] = utc_now()
+            _archive_run(data, active)
+            wave = _find_wave(data, active["waveId"])
+            if args.state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
+                wave["status"] = "blocked"
+            _set_health(data, heartbeat=True)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "activeRun": active}, ensure_ascii=False, indent=2))
+            return 0
+        if action == "reconcile":
+            if active.get("state") != "running":
+                print(json.dumps({"ok": True, "expired": False, "drift": False, "activeRun": active}, ensure_ascii=False, indent=2))
+                return 0
+            snap = compute_snapshot(repo)
+            expected = args.expected_tree or active.get("startTree")
+            drift = bool(expected and snap["tree"] != expected)
+            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
+            wave = _find_wave(data, active["waveId"])
+            if expired and active.get("state") == "running":
+                active["state"] = "timed_out"
+                active["endedAt"] = active.get("endedAt") or utc_now()
+                active["lastError"] = "run deadline exceeded"
+                if wave.get("status") not in {"committed", "done"}:
+                    wave["status"] = "blocked"
+            if drift:
+                drift_msg = f"unexpected tree drift: expected {expected}, got {snap['tree']}"
+                active["lastError"] = f"{active['lastError']}; {drift_msg}" if expired else drift_msg
+                if wave.get("status") not in {"committed", "done"}:
+                    wave["status"] = "blocked"
+            if expired:
+                _archive_run(data, active)
+            changed = expired or drift
+            if changed:
+                _set_health(data, heartbeat=False)
+                _save_ledger_unlocked(ledger_path, data)
+            payload = {
+                "ok": not (expired or drift), "expired": expired, "drift": drift,
+                "expectedTree": expected, "actualTree": snap["tree"],
+                "suggestion": "inspect tree drift and repair or stop the run" if drift else ("restart the timed-out run" if expired else None),
+                "activeRun": active, "waveStatus": wave.get("status"),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 2 if (expired or drift) else 0
+        raise ValueError(f"Unknown run action: {action}")
+
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    """Fault-injection verification in an isolated temporary Git repository."""
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="wave_ops_selftest_") as td:
+        root = Path(td)
+        repo = root / "repo"
+        repo.mkdir()
+        run_git(repo, ["init", "-b", "main"])
+        run_git(repo, ["config", "user.email", "selftest@example.invalid"])
+        run_git(repo, ["config", "user.name", "Selftest"])
+        (repo / "base.txt").write_text("v1\n", encoding="utf-8")
+        run_git(repo, ["add", "base.txt"])
+        run_git(repo, ["commit", "-m", "init"])
+
+        # 1. Untracked new file included in TREE_B
+        (repo / "base.txt").write_text("v2\n", encoding="utf-8")
+        (repo / "new_untracked.txt").write_text("hello untracked\n", encoding="utf-8")
+        snap_b = compute_snapshot(repo)
+        assert "new_untracked.txt" in snap_b["files"]["untracked"]
+        tree_b = snap_b["tree"]
+        results.append({"test": "untracked_in_snapshot", "passed": True, "tree": tree_b})
+
+        # 2. Secondary edit to already-M file caught by verify (exit code 2)
+        (repo / "base.txt").write_text("tampered by reviewer\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_tamper = cmd_verify(argparse.Namespace(repo=str(repo), expected_tree=tree_b, check_staged=False))
+        assert rc_tamper == 2
+        results.append({"test": "secondary_edit_detected", "passed": True})
+        (repo / "base.txt").write_text("v2\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_verify(argparse.Namespace(repo=str(repo), expected_tree=tree_b, check_staged=False)) == 0
+
+        # 3. Unstaged/untracked file missing from staging caught by --check-staged (exit code 2)
+        run_git(repo, ["add", "base.txt"])  # intentionally omit new_untracked.txt
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_partial = cmd_verify(argparse.Namespace(repo=str(repo), expected_tree=tree_b, check_staged=True))
+        assert rc_partial == 2
+        results.append({"test": "partial_staging_detected", "passed": True})
+
+        # 4. export-review captures untracked content & readonly snapshot matches TREE_B (and re-run overwrites RO dir)
+        ro_dir = root / "ro_snap"
+        patch_out = root / "review.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(2):
+                rc = cmd_export_review(
+                    argparse.Namespace(
+                        repo=str(repo),
+                        baseline="HEAD",
+                        from_tree=None,
+                        to_tree=None,
+                        out=str(patch_out),
+                        readonly_snapshot=str(ro_dir),
+                        max_bytes=0,
+                    )
+                )
+                assert rc == 0
+        assert "hello untracked" in patch_out.read_text(encoding="utf-8")
+        assert (ro_dir / "new_untracked.txt").read_text(encoding="utf-8") == "hello untracked\n"
+        results.append({"test": "export_review_and_readonly_snapshot", "passed": True})
+
+        # 5. B->C delta export excludes unchanged files
+        (repo / "base.txt").write_text("v3-fixed\n", encoding="utf-8")
+        snap_c = compute_snapshot(repo)
+        delta_out = root / "delta.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cmd_export_review(
+                argparse.Namespace(
+                    repo=str(repo),
+                    baseline=None,
+                    from_tree=tree_b,
+                    to_tree=snap_c["tree"],
+                    out=str(delta_out),
+                    readonly_snapshot=None,
+                    max_bytes=0,
+                )
+            )
+        assert rc == 0
+        delta_txt = delta_out.read_text(encoding="utf-8")
+        assert "v3-fixed" in delta_txt and "new_untracked.txt" not in delta_txt
+        results.append({"test": "delta_export_B_to_C", "passed": True})
+
+        # 6. dirty-pack preserves WIP without mutating working tree
+        pack_dir = root / "dirty_pack"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cmd_dirty_pack(argparse.Namespace(repo=str(repo), out=str(pack_dir)))
+        assert rc == 0
+        assert (pack_dir / "wip.patch").exists() and (pack_dir / "manifest.json").exists()
+        assert compute_snapshot(repo)["tree"] == snap_c["tree"]
+        results.append({"test": "dirty_pack_non_destructive", "passed": True})
+
+        # 7. Persistent ledger + emit-paseo-metadata round-trip
+        ledger_file = default_ledger_path(repo)
+        assert not (repo / "wave-cockpit-ledger.json").exists()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_ledger(
+                argparse.Namespace(
+                    repo=str(repo),
+                    file=None,
+                    ledger_action="init",
+                    project="SelftestProj",
+                    goal="Verify ledger",
+                    mode="long-run",
+                    branch="main",
+                    baseline_sha=snap_c["head"],
+                    stage="Stage 1",
+                    orchestrator_id="orch-1",
+                    context_limit=300000,
+                )
+            )
+            cmd_ledger(
+                argparse.Namespace(
+                    repo=str(repo),
+                    file=None,
+                    ledger_action="upsert-wave",
+                    wave_id="W1",
+                    title="Core Wave",
+                    status="reviewing",
+                    depends_on="",
+                    requirements="R1,R2",
+                    worktree=str(repo),
+                    branch="main",
+                    workspace_id="wks_1",
+                    exec_agent_id="ag_1",
+                    model="codex/gpt-6.3-astra (high)",
+                    review_tier="single",
+                    review_rationale="local adapter",
+                    snapshot_tree=snap_c["tree"],
+                    snapshot_verified="true",
+                    repair_count=0,
+                    delta_review_count=0,
+                    p0=0,
+                    p1=1,
+                    p2=0,
+                    p3_dropped=2,
+                    commit_sha=None,
+                    metrics="0 warnings",
+                    next_action="fix 1 P1",
+                )
+            )
+            cmd_ledger(
+                argparse.Namespace(
+                    repo=str(repo),
+                    file=None,
+                    ledger_action="checkpoint",
+                    wave_id="W1",
+                    verified_cmd="pytest -q",
+                    note="clean pass",
+                )
+            )
+        with contextlib.redirect_stdout(buf):
+            cmd_ledger(argparse.Namespace(repo=str(repo), file=None, ledger_action="emit-paseo-metadata"))
+        emitted = json.loads(buf.getvalue())
+        assert "waveCockpit" in emitted and emitted["waveCockpit"]["waves"][0]["id"] == "W1"
+        assert emitted["waveCockpit"]["git"]["dirty"] is True
+        saved = load_ledger(ledger_file)
+        assert saved["waves"][0]["snapshotVerified"] is True and len(saved["checkpoints"]) == 1
+        assert compute_snapshot(repo)["tree"] == snap_c["tree"]
+        results.append({"test": "ledger_persistence_and_paseo_metadata", "passed": True})
+
+        # 7b. Init refuses overwrite and --force keeps revision monotonic.
+        isolated_ledger = root / "isolated-ledger.json"
+        init_base = argparse.Namespace(repo=None, file=str(isolated_ledger), ledger_action="init", project="Isolated", goal="init", mode="fast", branch=None, baseline_sha=None, stage="Stage 0", orchestrator_id=None, context_limit=300000, force=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(init_base) == 0
+        first_revision = load_ledger(isolated_ledger)["revision"]
+        try:
+            cmd_ledger(init_base)
+            raise AssertionError("ledger init must reject overwrite")
+        except FileExistsError:
+            pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            force_init_args = vars(init_base).copy()
+            force_init_args["force"] = True
+            assert cmd_ledger(argparse.Namespace(**force_init_args)) == 0
+        assert load_ledger(isolated_ledger)["revision"] == first_revision + 1
+        results.append({"test": "ledger_init_overwrite_guard", "passed": True})
+
+        # 8. Four concurrent CLI writers retain every revision and wave.
+        before_revision = load_ledger(ledger_file)["revision"]
+        script_path = str(Path(__file__).resolve())
+        commands = []
+        for idx in range(4):
+            if idx % 2 == 0:
+                commands.append([sys.executable, script_path, "ledger", "--repo", str(repo), "upsert-wave", "--wave-id", f"W{idx + 2}", "--status", "executing"])
+            else:
+                commands.append([sys.executable, script_path, "ledger", "--repo", str(repo), "set-state", "--stage", f"Stage {idx}"])
+        procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for cmd in commands]
+        outputs = [proc.communicate(timeout=20) for proc in procs]
+        assert all(proc.returncode == 0 for proc in procs), outputs
+        concurrent_saved = load_ledger(ledger_file)
+        assert concurrent_saved["revision"] == before_revision + 4
+        assert {wave["id"] for wave in concurrent_saved["waves"]} >= {"W1", "W2", "W4"}
+        results.append({"test": "concurrent_ledger_writers", "passed": True, "writes": 4})
+
+        # 9. Checkpoint execution and cache behavior are proven by an external counter.
+        counter_file = root / "verify-count.txt"
+        marker_file = root / "verify-fail.marker"
+        counter_file.write_text("0", encoding="utf-8")
+        python_cmd = '"' + str(sys.executable).replace('"', '\\"') + '"'
+        counter_literal = repr(str(counter_file))
+        marker_literal = repr(str(marker_file))
+        verify_code = (
+            f"from pathlib import Path; p=Path({counter_literal}); n=int(p.read_text()) if p.exists() else 0; p.write_text(str(n+1)); "
+            f"__import__('sys').exit(3) if Path({marker_literal}).exists() else None"
+        )
+        success_cmd = f'{python_cmd} -c "{verify_code}"'
+        success_ns = argparse.Namespace(repo=str(repo), file=None, ledger_action="checkpoint", wave_id="W1", verified_cmd=None, run=success_cmd, no_cache=False, note="success")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(success_ns) == 0
+        assert counter_file.read_text(encoding="utf-8") == "1"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(success_ns) == 0
+        assert counter_file.read_text(encoding="utf-8") == "1"
+        force_args = vars(success_ns).copy()
+        force_args["no_cache"] = True
+        force_ns = argparse.Namespace(**force_args)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(force_ns) == 0
+        assert counter_file.read_text(encoding="utf-8") == "2"
+        marker_file.write_text("fail\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(force_ns) == 3
+        marker_file.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(success_ns) == 0
+        assert counter_file.read_text(encoding="utf-8") == "4"
+        saved = load_ledger(ledger_file)
+        last_wave = saved["waves"][0]
+        assert last_wave["lastVerifiedTree"] == saved["checkpoints"][-1]["tree"]
+        assert last_wave["lastVerifiedCmd"] == success_cmd and last_wave["lastVerifiedExitCode"] == 0
+        assert saved["checkpoints"][-1]["cached"] is False
+        results.append({"test": "checkpoint_run_and_content_cache", "passed": True})
+
+        # 10. Run lease guards detect drift/expiry, enforce required agent-id, and reject terminal operations.
+        try:
+            cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="", workspace_id="wks", timeout_sec=1800, next_action="verify", force=False))
+            raise AssertionError("empty agent-id must be rejected")
+        except ValueError:
+            pass
+        start_ns = argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent", workspace_id="wks", timeout_sec=1800, next_action="verify", force=False)
+        start_buf = io.StringIO()
+        with contextlib.redirect_stdout(start_buf):
+            assert cmd_run(start_ns) == 0
+        run_id = json.loads(start_buf.getvalue())["activeRun"]["runId"]
+        try:
+            cmd_run(start_ns)
+            raise AssertionError("running lease must reject a second start")
+        except RuntimeError:
+            pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="heartbeat", run_id=run_id, note="alive")) == 0
+        (repo / "lease-drift.txt").write_text("drift\n", encoding="utf-8")
+        rec_buf = io.StringIO()
+        with contextlib.redirect_stdout(rec_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="reconcile", run_id=run_id, expected_tree=None)) == 2
+        assert json.loads(rec_buf.getvalue())["drift"] is True
+        with _ledger_lock(ledger_file):
+            lease_data = load_ledger(ledger_file)
+            lease_data["activeRun"]["deadlineAt"] = "2000-01-01T00:00:00Z"
+            lease_data["waves"][0]["status"] = "executing"
+            _save_ledger_unlocked(ledger_file, lease_data)
+        heartbeat_buf = io.StringIO()
+        with contextlib.redirect_stdout(heartbeat_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="heartbeat", run_id=run_id, note="late")) == 2
+        hb_payload = json.loads(heartbeat_buf.getvalue())
+        assert hb_payload["expired"] is True and hb_payload["activeRun"].get("endedAt")
+        post_hb = load_ledger(ledger_file)
+        assert post_hb["waves"][0]["status"] == "blocked"
+        history_before = len(post_hb["runHistory"])
+        assert any(item.get("runId") == run_id for item in post_hb["runHistory"])
+        try:
+            cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=run_id, state="failed", error="selftest"))
+            raise AssertionError("terminal lease must reject stop")
+        except RuntimeError:
+            pass
+        assert len(load_ledger(ledger_file)["runHistory"]) == history_before
+        # Timed-out leases remain deduplicated in runHistory when a replacement starts.
+        replacement_buf = io.StringIO()
+        with contextlib.redirect_stdout(replacement_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent2", workspace_id="wks", timeout_sec=1800, next_action="finish", force=False)) == 0
+        assert sum(1 for item in load_ledger(ledger_file)["runHistory"] if item.get("runId") == run_id) == 1
+        replacement_id = json.loads(replacement_buf.getvalue())["activeRun"]["runId"]
+        # Reconcile timeout also sets endedAt, blocks the wave, and archives cleanly.
+        with _ledger_lock(ledger_file):
+            lease_data = load_ledger(ledger_file)
+            lease_data["activeRun"]["deadlineAt"] = "2000-01-01T00:00:00Z"
+            _save_ledger_unlocked(ledger_file, lease_data)
+        rec_exp_buf = io.StringIO()
+        with contextlib.redirect_stdout(rec_exp_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="reconcile", run_id=replacement_id, expected_tree=None)) == 2
+        rec_exp = json.loads(rec_exp_buf.getvalue())
+        assert rec_exp["expired"] is True and rec_exp["activeRun"].get("endedAt") and rec_exp["waveStatus"] == "blocked"
+        assert sum(1 for item in load_ledger(ledger_file)["runHistory"] if item.get("runId") == replacement_id) == 1
+        # Start a final clean run and stop as completed.
+        final_buf = io.StringIO()
+        with contextlib.redirect_stdout(final_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent3", workspace_id="wks", timeout_sec=1800, next_action="finish", force=False)) == 0
+        final_id = json.loads(final_buf.getvalue())["activeRun"]["runId"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=final_id, state="completed", error=None)) == 0
+        assert load_ledger(ledger_file)["activeRun"]["state"] == "completed"
+        results.append({"test": "run_lease_lifecycle", "passed": True})
+
+        # 11. Review export refuses implicit truncation and allows explicit truncation.
+        (repo / "非 ASCII 文件.txt").write_text("utf8 path\n", encoding="utf-8")
+        try:
+            cmd_export_review(argparse.Namespace(repo=str(repo), baseline="HEAD", from_tree=None, to_tree=None, out=None, readonly_snapshot=None, max_bytes=-1, allow_truncate=False))
+            raise AssertionError("negative max-bytes must be rejected")
+        except ValueError:
+            pass
+        trunc_buf = io.StringIO()
+        with contextlib.redirect_stdout(trunc_buf):
+            rc = cmd_export_review(argparse.Namespace(repo=str(repo), baseline="HEAD", from_tree=None, to_tree=None, out=None, readonly_snapshot=None, max_bytes=1, allow_truncate=False))
+        assert rc == 3
+        trunc_meta = json.loads(trunc_buf.getvalue())
+        assert trunc_meta["filesBySize"] and trunc_meta["truncated"] is False
+        assert any("非 ASCII 文件.txt" in item["path"] for item in trunc_meta["filesBySize"])
+        trunc_out = root / "truncated.md"
+        with contextlib.redirect_stdout(trunc_buf := io.StringIO()):
+            rc = cmd_export_review(argparse.Namespace(repo=str(repo), baseline="HEAD", from_tree=None, to_tree=None, out=str(trunc_out), readonly_snapshot=None, max_bytes=1, allow_truncate=True))
+        assert rc == 0 and json.loads(trunc_buf.getvalue())["truncated"] is True
+        results.append({"test": "export_review_truncation_guard", "passed": True})
+
+        # 13. Workspace ownership and repository metadata stay bound to the ledger.
+        workspace_ledger = git_common_dir(repo) / "workspace-ownership-ledger.json"
+        empty_workspace_ledger = git_common_dir(repo) / "workspace-empty-ledger.json"
+        workspace_init = argparse.Namespace(
+            repo=None,
+            file=str(workspace_ledger),
+            ledger_action="init",
+            project="Workspace",
+            goal="ownership",
+            mode="fast",
+            branch=None,
+            baseline_sha=None,
+            stage="Stage 0",
+            orchestrator_id=None,
+            context_limit=300000,
+            workspace_id="wks_alpha",
+            force=False,
+        )
+        empty_init_args = vars(workspace_init).copy()
+        empty_init_args["file"] = str(empty_workspace_ledger)
+        empty_init_args["workspace_id"] = ""
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**empty_init_args)) == 0
+            assert cmd_ledger(workspace_init) == 0
+        assert load_ledger(empty_workspace_ledger)["ownerWorkspaceId"] is None
+        assert load_ledger(workspace_ledger)["ownerWorkspaceId"] == "wks_alpha"
+        metadata_buf = io.StringIO()
+        with contextlib.redirect_stdout(metadata_buf):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(workspace_ledger), ledger_action="emit-paseo-metadata")) == 0
+        metadata = json.loads(metadata_buf.getvalue())["waveCockpit"]
+        assert metadata["ownerWorkspaceId"] == "wks_alpha"
+        assert Path(metadata["ledgerPath"]).is_absolute() and Path(metadata["ledgerPath"]).is_file()
+        assert metadata["repoPath"] == str(repo.resolve())
+        subdir = repo / "nested"
+        subdir.mkdir()
+        previous_cwd = Path.cwd()
+        try:
+            os.chdir(subdir)
+            subdir_metadata_buf = io.StringIO()
+            with contextlib.redirect_stdout(subdir_metadata_buf):
+                assert cmd_ledger(argparse.Namespace(repo=None, file=None, ledger_action="emit-paseo-metadata")) == 0
+        finally:
+            os.chdir(previous_cwd)
+        subdir_metadata = json.loads(subdir_metadata_buf.getvalue())["waveCockpit"]
+        assert subdir_metadata["repoPath"] == str(repo.resolve())
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(
+                argparse.Namespace(
+                    repo=None,
+                    file=str(workspace_ledger),
+                    ledger_action="set-state",
+                    stage=None,
+                    status=None,
+                    orchestrator_id=None,
+                    context_used=None,
+                    context_limit=None,
+                    handoff_inc=False,
+                    workspace_id="wks_beta",
+                )
+            ) == 0
+        assert load_ledger(workspace_ledger)["ownerWorkspaceId"] == "wks_beta"
+        worktree_git_dir = git_common_dir(repo) / "worktrees" / "selftest-wt"
+        worktree_git_dir.mkdir(parents=True)
+        worktree_root = root / "linked-worktree"
+        (worktree_root / ".git").mkdir(parents=True)
+        relative_gitdir = os.path.relpath(worktree_root / ".git", worktree_git_dir)
+        (worktree_git_dir / "gitdir").write_text(relative_gitdir + "\n", encoding="utf-8")
+        worktree_ledger = worktree_git_dir / "worktree-ledger.json"
+        worktree_ledger.write_text(json.dumps(load_ledger(workspace_ledger), ensure_ascii=False), encoding="utf-8")
+        worktree_metadata_buf = io.StringIO()
+        with contextlib.redirect_stdout(worktree_metadata_buf):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(worktree_ledger), ledger_action="emit-paseo-metadata")) == 0
+        worktree_metadata = json.loads(worktree_metadata_buf.getvalue())["waveCockpit"]
+        assert worktree_metadata["repoPath"] == str(worktree_root.resolve())
+        results.append({"test": "ledger_workspace_ownership_metadata", "passed": True})
+        _rmtree_force(ro_dir)
+
+        # 14. Read-only snapshot keeps internal symlinks safe and rejects escaping symlinks.
+        sym_repo = root / "sym_repo"
+        sym_repo.mkdir()
+        run_git(sym_repo, ["init", "-b", "main"])
+        run_git(sym_repo, ["config", "user.email", "selftest@example.invalid"])
+        run_git(sym_repo, ["config", "user.name", "Selftest"])
+        (sym_repo / "real.txt").write_text("inside\n", encoding="utf-8")
+        os.symlink("real.txt", sym_repo / "internal_link.txt")
+        run_git(sym_repo, ["add", "."])
+        run_git(sym_repo, ["commit", "-m", "init symlink"])
+        ro_sym = root / "ro_sym"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_export_review(
+                argparse.Namespace(
+                    repo=str(sym_repo),
+                    baseline=None,
+                    from_tree=None,
+                    to_tree=None,
+                    out=None,
+                    readonly_snapshot=str(ro_sym),
+                    max_bytes=0,
+                    allow_truncate=False,
+                )
+            ) == 0
+        assert (ro_sym / "internal_link.txt").is_symlink()
+        assert (ro_sym / "internal_link.txt").read_text(encoding="utf-8") == "inside\n"
+        _rmtree_force(ro_sym)
+        outside_file = root / "outside_secret.txt"
+        outside_file.write_text("keep writable\n", encoding="utf-8")
+        outside_file.chmod(0o644)
+        os.symlink(str(outside_file), sym_repo / "escape_link.txt")
+        try:
+            cmd_export_review(
+                argparse.Namespace(
+                    repo=str(sym_repo),
+                    baseline=None,
+                    from_tree=None,
+                    to_tree=None,
+                    out=None,
+                    readonly_snapshot=str(ro_sym),
+                    max_bytes=0,
+                    allow_truncate=False,
+                )
+            )
+            raise AssertionError("escaping symlink must be rejected")
+        except ValueError:
+            pass
+        assert bool(outside_file.stat().st_mode & stat.S_IWUSR)
+        if ro_sym.exists():
+            _rmtree_force(ro_sym)
+        results.append({"test": "readonly_snapshot_symlink_safety", "passed": True})
+
+        # 15. Cross-repo --file resolution & trailing --repo/--file CLI positions work outside git cwd.
+        outside_cwd = root / "outside_cwd"
+        outside_cwd.mkdir()
+        status_proc = subprocess.run(
+            [sys.executable, script_path, "ledger", "status", "--file", str(ledger_file)],
+            cwd=str(outside_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert status_proc.returncode == 0, status_proc.stderr
+        cp_proc = subprocess.run(
+            [
+                sys.executable,
+                script_path,
+                "ledger",
+                "checkpoint",
+                "--file",
+                str(ledger_file),
+                "--wave-id",
+                "W1",
+                "--run",
+                f'{python_cmd} -c "import os; print(os.getcwd())"',
+                "--no-cache",
+                "--note",
+                "cross-repo",
+            ],
+            cwd=str(outside_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cp_proc.returncode == 0, cp_proc.stderr
+        cp_out = json.loads(cp_proc.stdout)["checkpoint"]
+        assert cp_out["tree"] == compute_snapshot(repo)["tree"]
+        assert str(repo.resolve()) in cp_out["summary"]
+        run_proc = subprocess.run(
+            [
+                sys.executable,
+                script_path,
+                "run",
+                "start",
+                "--file",
+                str(ledger_file),
+                "--wave-id",
+                "W1",
+                "--agent-id",
+                "agent_xrepo",
+                "--timeout-sec",
+                "1800",
+            ],
+            cwd=str(outside_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_proc.returncode == 0, run_proc.stderr
+        xrepo_run = json.loads(run_proc.stdout)["activeRun"]
+        assert xrepo_run["startTree"] == compute_snapshot(repo)["tree"]
+        stop_proc = subprocess.run(
+            [
+                sys.executable,
+                script_path,
+                "run",
+                "stop",
+                "--file",
+                str(ledger_file),
+                "--run-id",
+                xrepo_run["runId"],
+                "--state",
+                "completed",
+            ],
+            cwd=str(outside_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert stop_proc.returncode == 0, stop_proc.stderr
+        missing_agent_proc = subprocess.run(
+            [sys.executable, script_path, "run", "start", "--file", str(ledger_file), "--wave-id", "W1"],
+            cwd=str(outside_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert missing_agent_proc.returncode != 0
+        results.append({"test": "cross_repo_file_arg_and_cli_positions", "passed": True})
+
+        # 16. Stale .reclaim gate and orphan .lock are automatically recovered.
+        stale_ledger = root / "stale-lock-ledger.json"
+        stale_lock = stale_ledger.with_name(stale_ledger.name + ".lock")
+        stale_gate = stale_lock.with_suffix(".reclaim")
+        stale_lock.write_text(json.dumps({"token": "dead", "pid": 999999, "at": "2000-01-01T00:00:00Z"}), encoding="utf-8")
+        stale_gate.write_text(json.dumps({"token": "dead", "pid": 999999, "at": "2000-01-01T00:00:00Z"}), encoding="utf-8")
+        old_ts = time.time() - 30.0
+        os.utime(stale_lock, (old_ts, old_ts))
+        os.utime(stale_gate, (old_ts, old_ts))
+        with _ledger_lock(stale_ledger, timeout_sec=5.0):
+            assert stale_lock.exists()
+        assert not stale_lock.exists() and not stale_gate.exists()
+        results.append({"test": "stale_reclaim_gate_recovery", "passed": True})
+
+    print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Deterministic snapshot, review-export & wave-ledger helper.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("snapshot", help="Compute deterministic Git tree digest including untracked files.")
+    sp.add_argument("--repo", default=None)
+    sp.set_defaults(func=cmd_snapshot)
+
+    vp = sub.add_parser("verify", help="Verify worktree (and optionally staged index) matches expected tree SHA.")
+    vp.add_argument("--repo", default=None)
+    vp.add_argument("--expected-tree", required=True)
+    vp.add_argument("--check-staged", action="store_true")
+    vp.set_defaults(func=cmd_verify)
+
+    ep = sub.add_parser("export-review", help="Export full A->B or delta B->C changeset and optional read-only snapshot.")
+    ep.add_argument("--repo", default=None)
+    ep.add_argument("--baseline", default=None)
+    ep.add_argument("--from-tree", default=None)
+    ep.add_argument("--to-tree", default=None)
+    ep.add_argument("--out", default=None)
+    ep.add_argument("--readonly-snapshot", default=None)
+    ep.add_argument("--max-bytes", type=int, default=0)
+    ep.add_argument("--allow-truncate", action="store_true")
+    ep.set_defaults(func=cmd_export_review)
+
+    dp = sub.add_parser("dirty-pack", help="Export dirty uncommitted WIP non-destructively for worktree transfer.")
+    dp.add_argument("--repo", default=None)
+    dp.add_argument("--out", required=True)
+    dp.set_defaults(func=cmd_dirty_pack)
+
+    lp = sub.add_parser("ledger", help="Manage persistent machine-readable Wave Ledger & Paseo workspace metadata.")
+    lp.add_argument("--repo", default=None)
+    lp.add_argument("--file", default=None)
+    lsub = lp.add_subparsers(dest="ledger_action", required=True)
+
+    li = lsub.add_parser("init")
+    li.add_argument("--goal", required=True)
+    li.add_argument("--project", default=None)
+    li.add_argument("--mode", choices=["fast", "standard", "long-run"], default="standard")
+    li.add_argument("--branch", default=None)
+    li.add_argument("--baseline-sha", default=None)
+    li.add_argument("--stage", default="Stage 0")
+    li.add_argument("--orchestrator-id", default=None)
+    li.add_argument("--context-limit", type=int, default=300000)
+    li.add_argument("--workspace-id", default=None)
+    li.add_argument("--force", action="store_true")
+
+    ls = lsub.add_parser("status")
+    ls.set_defaults(func=cmd_ledger)
+
+    le = lsub.add_parser("emit-paseo-metadata")
+    le.set_defaults(func=cmd_ledger)
+
+    lst = lsub.add_parser("set-state")
+    lst.add_argument("--stage", default=None)
+    lst.add_argument("--status", default=None)
+    lst.add_argument("--orchestrator-id", default=None)
+    lst.add_argument("--context-used", type=int, default=None)
+    lst.add_argument("--context-limit", type=int, default=None)
+    lst.add_argument("--handoff-inc", action="store_true")
+    lst.add_argument("--workspace-id", default=None)
+
+    lu = lsub.add_parser("upsert-wave")
+    lu.add_argument("--wave-id", required=True)
+    lu.add_argument("--title", default=None)
+    lu.add_argument("--status", default=None)
+    lu.add_argument("--depends-on", default=None)
+    lu.add_argument("--requirements", default=None)
+    lu.add_argument("--worktree", default=None)
+    lu.add_argument("--branch", default=None)
+    lu.add_argument("--workspace-id", default=None)
+    lu.add_argument("--exec-agent-id", default=None)
+    lu.add_argument("--model", default=None)
+    lu.add_argument("--review-tier", choices=["single", "dual"], default=None)
+    lu.add_argument("--review-rationale", default=None)
+    lu.add_argument("--snapshot-tree", default=None)
+    lu.add_argument("--snapshot-verified", default=None)
+    lu.add_argument("--repair-count", type=int, default=None)
+    lu.add_argument("--delta-review-count", type=int, default=None)
+    lu.add_argument("--p0", type=int, default=None)
+    lu.add_argument("--p1", type=int, default=None)
+    lu.add_argument("--p2", type=int, default=None)
+    lu.add_argument("--p3-dropped", type=int, default=None)
+    lu.add_argument("--commit-sha", default=None)
+    lu.add_argument("--metrics", default=None)
+    lu.add_argument("--next-action", default=None)
+    lu.add_argument("--pushed", default=None)
+    lu.add_argument("--deadline-at", default=None)
+
+    lr = lsub.add_parser("add-reviewer")
+    lr.add_argument("--wave-id", required=True)
+    lr.add_argument("--agent-id", required=True)
+    lr.add_argument("--model", default=None)
+    lr.add_argument("--status", default="running")
+    lr.add_argument("--verdict", default=None)
+
+    lc = lsub.add_parser("checkpoint")
+    lc.add_argument("--wave-id", required=True)
+    lc.add_argument("--verified-cmd", default=None)
+    lc.add_argument("--run", default=None)
+    lc.add_argument("--no-cache", action="store_true")
+    lc.add_argument("--note", default=None)
+
+    for lsub_parser in (li, ls, le, lst, lu, lr, lc):
+        lsub_parser.add_argument("--repo", default=argparse.SUPPRESS)
+        lsub_parser.add_argument("--file", default=argparse.SUPPRESS)
+
+    lp.set_defaults(func=cmd_ledger)
+
+    rp = sub.add_parser("run", help="Manage an active wave execution lease.")
+    rp.add_argument("--repo", default=None)
+    rp.add_argument("--file", default=None)
+    rsub = rp.add_subparsers(dest="run_action", required=True)
+    rstart = rsub.add_parser("start")
+    rstart.add_argument("--repo", default=argparse.SUPPRESS)
+    rstart.add_argument("--file", default=argparse.SUPPRESS)
+    rstart.add_argument("--wave-id", required=True)
+    rstart.add_argument("--agent-id", required=True)
+    rstart.add_argument("--workspace-id", default=None)
+    rstart.add_argument("--timeout-sec", type=int, default=1800)
+    rstart.add_argument("--next-action", default=None)
+    rstart.add_argument("--force", action="store_true")
+    rheart = rsub.add_parser("heartbeat")
+    rheart.add_argument("--repo", default=argparse.SUPPRESS)
+    rheart.add_argument("--file", default=argparse.SUPPRESS)
+    rheart.add_argument("--run-id", default=None)
+    rheart.add_argument("--note", default=None)
+    rstop = rsub.add_parser("stop")
+    rstop.add_argument("--repo", default=argparse.SUPPRESS)
+    rstop.add_argument("--file", default=argparse.SUPPRESS)
+    rstop.add_argument("--run-id", default=None)
+    rstop.add_argument("--state", choices=["stopped", "completed", "failed", "timed_out"], default="stopped")
+    rstop.add_argument("--error", default=None)
+    rrec = rsub.add_parser("reconcile")
+    rrec.add_argument("--repo", default=argparse.SUPPRESS)
+    rrec.add_argument("--file", default=argparse.SUPPRESS)
+    rrec.add_argument("--run-id", default=None)
+    rrec.add_argument("--expected-tree", default=None)
+    rp.set_defaults(func=cmd_run)
+
+    stp = sub.add_parser("selftest", help="Run isolated temporary-repo fault-injection self-tests.")
+    stp.set_defaults(func=cmd_selftest)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

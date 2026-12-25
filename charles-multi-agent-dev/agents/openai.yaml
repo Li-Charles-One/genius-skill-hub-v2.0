@@ -1,0 +1,4 @@
+interface:
+  display_name: "Charles Multi-Agent Dev"
+  short_description: "四模式（含极限重构）波次协作、并发账本、租约与 Paseo 驾驶舱"
+  default_prompt: "Use $charles-multi-agent-dev to choose Fast/Standard/Long-Run/Extreme, run snapshot and ledger init, dispatch the pure two-family routes, use checkpoint --run and run leases, sync Paseo waveCockpit, perform dual-track snapshot-verified review, and finish at full-stop."

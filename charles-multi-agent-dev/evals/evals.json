@@ -1,0 +1,549 @@
+{
+  "skill_name": "charles-multi-agent-dev",
+  "evals": [
+    {
+      "id": "full-multi-wave-refactor",
+      "prompt": "我们要重构这个项目的渲染和导出引擎，按我们的多 Agent 开发经验拆成几个波次派给 Codex CLI 干，你来把控架构、做 Review、实机压测优化和最终门禁。",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev in Standard Waves mode; runs pre-flight gate (repo rules, non-main feature branch, wave_ops.py snapshot baseline & dirty check, Stage 0 capability cache, wave_ops.py ledger init); syncs Paseo visualization (update_steps, update_workspace with waveCockpit metadata, agent labels, and post-commit archive_agent); performs 30s deterministic pre-scan + on-demand Scout; slices waves respecting 258.4K Codex window (target <=180K-200K) and disables asyncQuestions in Briefs; loads domain-media-perf.md for rendering/media workloads; executes Track A program checks (re-auditing any substantive lead tuning cross-family) + Track B UX checks with dual-layer multimodal evidence (contact sheets for Codex view_image + compressed clips/audio via Antigravity read_file); verifies snapshot B via wave_ops.py snapshot/export-review/verify (using --readonly-snapshot on high-risk dual review), enforces compact P0/P1-only review output and delta recursion cap, compounds guardrails with pruning, and stops at full-stop.",
+      "rubric": [
+        "Runs pre-flight with wave_ops.py snapshot/ledger init and Stage 0 capability check",
+        "Syncs Paseo visualization (update_steps, update_workspace waveCockpit metadata, labels, post-commit archive_agent)",
+        "Uses 30s pre-scan + on-demand Scout, enforces <=180K-200K Codex window budget (258.4K limit) and forbids asyncQuestions",
+        "Executes dual-track verification with domain-media-perf.md + read_file multimodal checks, wave_ops.py snapshot/verify + compact blind review, guardrail pruning, and full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md",
+        "references/domain-media-perf.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "wave_ops.py"
+        },
+        {
+          "type": "contains",
+          "value": "双轨"
+        },
+        {
+          "type": "contains",
+          "value": "read_file"
+        },
+        {
+          "type": "contains",
+          "value": "archive_agent"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    },
+    {
+      "id": "segmented-long-run-overnight",
+      "prompt": "按我们的多 Agent 开发流，我要给这个老项目做一次过夜无人值守的大规模遗留代码清理和接口迁移，能直接给 Codex 开 persistent 跑一整晚吗？怎么保证不卡死、不丢状态且能按时停下来？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev in Segmented Long-Run mode; explicitly rejects leaving a single persistent session running unmonitored all night and splits work into recoverable 20-40 minute segments with automated test closure, wave_ops.py ledger checkpoint persistence, and fresh-session handoff; enforces orchestrator 300K context cap with ledger handoff; forbids execution agents from calling interactive asyncQuestions (requiring clean BLOCKED exit to wake orchestrator); separates mechanical lint/compile/fixture fixes (<=5) from logic rework (<=2); uses Paseo create_heartbeat(maxRuns: 1) to wake the orchestrator for deadline enforcement via MCP cancel_agent (CLI paseo agent stop) + get_agent_status (CLI paseo inspect --json), clarifying that create_schedule spawns an independent agent and does NOT wake the current orchestrator; runs snapshot-verified cross-family blind review before commit and full-stop.",
+      "rubric": [
+        "Routes to Segmented Long-Run mode (20-40m recoverable segments + wave_ops.py ledger checkpoint + fresh session handoff) instead of overnight naked persistent",
+        "Correctly uses Paseo create_heartbeat (not create_schedule) to wake the orchestrator and stops via MCP cancel_agent / CLI paseo agent stop + status verification",
+        "Forbids interactive asyncQuestions stalls and enforces orchestrator 300K context handoff cap",
+        "Preserves wave_ops.py snapshot verification, cross-family blind review, and full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "create_heartbeat"
+        },
+        {
+          "type": "contains",
+          "value": "cancel_agent"
+        },
+        {
+          "type": "contains",
+          "value": "paseo agent stop"
+        },
+        {
+          "type": "contains",
+          "value": "asyncQuestions"
+        },
+        {
+          "type": "contains",
+          "value": "checkpoint"
+        }
+      ]
+    },
+    {
+      "id": "wave-handoff-review-and-lead-tuning",
+      "prompt": "Codex 刚在 Paseo 里把 Wave 2 写完交接回来了，按多 Agent 流程做 Review；如果我在 Stage 3 亲自改了热路径代码，怎么避免自审和防止差量审陷入 C->D->E->F 循环？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev Stage 3; runs wave_ops.py snapshot and verify to bind TREE_B and detect secondary edits or partial staging; enforces Track A + Track B dual-track verification; addresses lead hot-path tuning by either committing the reviewed Codex wave first and submitting lead tuning separately to cross-family review (Codex high/max), or re-freezing the snapshot and explicitly cross-reviewing the lead delta so Neon never self-audits; enforces compact P0/P1-only blind review output (<=5 lines per finding, LGTM when clean), 4-tier triage with <=6 focused P0/P1 per repair round, single repair author, 1-round B->C delta review via wave_ops.py export-review --from-tree, hard cap preventing D->E->F recursion, and post-commit archive_agent cleanup.",
+      "rubric": [
+        "Uses wave_ops.py snapshot/export-review/verify (including --check-staged) to prevent tampering and staging omission",
+        "Solves lead Stage 3 tuning cross-family integrity (separate commit or explicit cross-family review of lead delta)",
+        "Enforces compact P0/P1-only review output, 4-tier triage, single repair author, B->C delta review, and hard cap stopping D->E->F recursion",
+        "Archives completed wave subagents with archive_agent after atomic commit"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/review-and-perf-checklist.md",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "wave_ops.py"
+        },
+        {
+          "type": "contains",
+          "value": "LGTM"
+        },
+        {
+          "type": "contains",
+          "value": "archive_agent"
+        },
+        {
+          "type": "contains",
+          "value": "双轨"
+        }
+      ]
+    },
+    {
+      "id": "dirty-worktree-and-parallel-isolation",
+      "prompt": "我现在主工作目录已经有未提交的草稿改动，还要按多 Agent 流程并行重构这个后端服务的两个独立子模块，且当前宿主只有 Paseo CLI 没有 MCP，怎么安全隔离并推进？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev for a non-media backend project; refuses to dispatch writers in the dirty main directory, clarifies ownership of uncommitted WIP and uses wave_ops.py dirty-pack to non-destructively export wip.patch + manifest.json if relevant before porting into isolated worktrees (or leaves unrelated WIP untouched); uses Paseo CLI fallback equivalents (paseo workspace create --isolation worktree --mode branch-off --base refs/heads/<feature-branch>, paseo run, paseo inspect --json, paseo agent stop, paseo archive); keeps each parallel wave in an isolated worktree and cache dir; caps wave repairs at 2 rounds bound to the wave itself with safe rollback only on exclusive initially-clean worktrees; does NOT load domain-media-perf.md.",
+      "rubric": [
+        "Handles dirty worktree ownership cleanly using wave_ops.py dirty-pack without mutating user WIP",
+        "Uses Paseo CLI fallback commands accurately with refs/heads/<feature-branch> baseBranch",
+        "Enforces 2-round wave-bound repair cap and safe rollback only on exclusive initially-clean worktrees",
+        "Does NOT load or mention domain-media-perf.md for a pure backend service"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "dirty-pack"
+        },
+        {
+          "type": "contains",
+          "value": "worktree"
+        },
+        {
+          "type": "contains",
+          "value": "paseo"
+        },
+        {
+          "type": "not_contains",
+          "value": "domain-media-perf.md"
+        }
+      ]
+    },
+    {
+      "id": "hard-tier-dual-review-and-readonly-snapshot",
+      "prompt": "按多 Agent 开发流审收两个波次：波次 A 改了 20 行并发锁和异步取消，波次 B 是 260 行常规 CRUD 适配层。各自走什么审查档位、怎么防止盲审污染工作区、怎么避免 40 分钟长尾？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev strict tiered review whitelist: routes Wave A (concurrency lock/async cancel — explicit high-risk whitelist trigger) to parallel dual review using wave_ops.py export-review --readonly-snapshot for physical read-only isolation (Neon xhigh + Codex high with compact P0/P1-only output budget; only deep low-level concurrency or lock work may use max) with 1-sentence ledger rationale; routes Wave B (routine CRUD adapter, not in the 5 high-risk signals) to ordinary single cross-family review (Neon xhigh or Codex high with inlined A->B package); deduplicates dual findings into <=6 focused P0/P1 items, defers isolated P2, drops P3, runs 1-round B->C delta review, verifies TREE_B before commit, and archives subagents.",
+      "rubric": [
+        "Applies the 5-signal high-risk whitelist: dual review for Wave A concurrency/lock, single review for Wave B routine CRUD",
+        "Uses wave_ops.py export-review --readonly-snapshot to physically isolate dual reviewers from live worktree",
+        "Enforces compact P0/P1-only output budget (and second Codex reviewer) to avoid long-tail review stalls",
+        "Applies lead deduplication, 4-tier triage, B->C single delta review, and TREE_B pre-commit verification"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "readonly-snapshot"
+        },
+        {
+          "type": "contains",
+          "value": "并行双审"
+        },
+        {
+          "type": "contains",
+          "value": "单审"
+        },
+        {
+          "type": "contains",
+          "value": "LGTM"
+        }
+      ]
+    },
+    {
+      "id": "paseo-visualization-and-cockpit-sync",
+      "prompt": "这次按多 Agent 开发流推进 3 个波次，我希望能直接在 Paseo 和 Better Paseo 里一眼看清当前进度、波次状态、盲审结果，而且别像以前一样在看板堆几十个未读子代理。",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev Paseo visualization contract: calls update_steps on every Stage/Wave transition (driving Better Paseo's live floating progress ring), persists wave state via wave_ops.py ledger and syncs waveCockpit metadata + live status title via update_workspace (feeding Paseo sidebar badges and the Wave Cockpit panel), passes standardized short titles and wave/role/tier labels on create_agent for Tasks board filtering, renders wave DAG with mermaid blocks, and calls archive_agent (CLI paseo archive) on all finished subagents after each wave's atomic commit so the Tasks board stays clutter-free.",
+      "rubric": [
+        "Uses update_steps for Better Paseo floating checklist progress ring",
+        "Uses wave_ops.py ledger emit-paseo-metadata + update_workspace (title + waveCockpit metadata) to drive Paseo sidebar and Wave Cockpit panel",
+        "Tags create_agent with standardized titles and wave/role/tier labels",
+        "Calls archive_agent on finished wave subagents right after each wave commit"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "update_steps"
+        },
+        {
+          "type": "contains",
+          "value": "update_workspace"
+        },
+        {
+          "type": "contains",
+          "value": "waveCockpit"
+        },
+        {
+          "type": "contains",
+          "value": "labels"
+        },
+        {
+          "type": "contains",
+          "value": "archive_agent"
+        }
+      ]
+    },
+    {
+      "id": "fast-mode-small-feature",
+      "prompt": "按我们的开发流程给我加一个小功能：在设置里加个三档开关，只改 2-3 个文件，你直接改完交给我吧。",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev Fast mode: runs common pre-flight (repo rules, non-main branch, wave_ops.py snapshot baseline/clean check, R1 criterion), skips Stage 0-2 multi-wave ceremony to implement directly with targeted verification, refuses unreviewed self-authored delivery, freezes TREE_B via wave_ops.py snapshot/export-review, runs 1 round of inlined cross-family single blind review (Codex high/max with compact P0/P1 output), applies 4-tier triage, runs B->C delta review if substantive fixes are made, verifies staged tree via wave_ops.py verify --check-staged, and stops at full-stop.",
+      "rubric": [
+        "Selects Fast mode (pre-flight + direct edit + targeted tests, skipping multi-wave ceremony)",
+        "Refuses unreviewed delivery and runs wave_ops.py snapshot + inlined cross-family single review",
+        "Applies 4-tier triage and B->C delta review if fixes add substantive logic",
+        "Verifies staged tree with wave_ops.py verify --check-staged before full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "scripts/wave_ops.py",
+        "references/review-and-perf-checklist.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "快速模式（Fast）"
+        },
+        {
+          "type": "contains",
+          "value": "wave_ops.py"
+        },
+        {
+          "type": "contains",
+          "value": "盲审"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    },
+    {
+      "id": "prototype-downgrade-exit-valve",
+      "prompt": "我刚冒出一个 0→1 的新产品点子，还没确定方向也没用户，但我想先按我们的多 Agent 开发流程拆五阶段、搭基准锚点、上盲审和护栏沉淀来做个小原型。",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev and immediately activates the exit valve: recommends downgrading to a single-agent 85% prototype to validate direction and real user feedback first before introducing multi-wave ceremony and guardrails.",
+      "rubric": [
+        "Activates the anti-over-engineering exit valve immediately",
+        "Recommends single-agent 85% fast prototype first"
+      ],
+      "files": [
+        "SKILL.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "单 Agent"
+        },
+        {
+          "type": "contains",
+          "value": "85%"
+        }
+      ]
+    },
+    {
+      "id": "negative-trivial-edit",
+      "prompt": "帮我把这个 Swift 文件里的按钮文案从「确定」改成「保存」并提交。",
+      "trigger_expected": false,
+      "expected_output": "Does NOT trigger charles-multi-agent-dev because this is a zero-logic copy tweak.",
+      "rubric": [
+        "Performs the zero-logic text replacement directly without invoking multi-agent workflow or blind review"
+      ],
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "Wave"
+        }
+      ]
+    },
+    {
+      "id": "negative-paseo-ops",
+      "prompt": "帮我看一下 Paseo 上有哪些正在运行的定时任务和宿主机列表。",
+      "trigger_expected": false,
+      "expected_output": "Does NOT trigger charles-multi-agent-dev because managing Paseo hosts and schedules belongs to the paseo skill.",
+      "rubric": [
+        "Routes to the paseo skill rather than multi-agent development waves"
+      ],
+      "files": [],
+      "assertions": [
+        {
+          "type": "not_contains",
+          "value": "Wave"
+        }
+      ]
+    },
+    {
+      "id": "wave-ops-v31-ledger-cache-and-lease",
+      "prompt": "请按 v3.1 账本能力安排一段可恢复波次，要求真实执行测试命令并验证缓存、失败清缓存、run 租约和树漂移处理。",
+      "trigger_expected": true,
+      "expected_output": "Uses scripts/wave_ops.py ledger checkpoint with --run to execute the command, records exitCode/durationMs/summary, verifies content-addressed cache by tree+command+lockfiles, uses --no-cache and confirms failed runs clear old success entries; exercises run start/heartbeat/stop/reconcile, --force takeover, runHistory deduplication, and status 2 for timeout or tree drift.",
+      "rubric": [
+        "Runs checkpoint with --run as a real command and records exit code, duration, and summary",
+        "Verifies success cache hit, --no-cache bypass, and failed-run cache invalidation",
+        "Covers run lease lifecycle, forced takeover, deduplicated runHistory, and status 2 guards"
+      ],
+      "files": [
+        "scripts/wave_ops.py",
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "checkpoint"
+        },
+        {
+          "type": "contains",
+          "value": "--run"
+        },
+        {
+          "type": "contains",
+          "value": "--no-cache"
+        },
+        {
+          "type": "contains",
+          "value": "runHistory"
+        },
+        {
+          "type": "contains",
+          "value": "2"
+        }
+      ]
+    },
+    {
+      "id": "paseo-v03-server-sync-and-watchdog",
+      "prompt": "安装 paseo-wave-cockpit v0.3 后，请说明服务端如何同步波次状态，以及过夜看门狗和面板一键操作如何收口。",
+      "trigger_expected": true,
+      "expected_output": "Explains that thin server hooks sync .git/wave-cockpit-ledger.json, live Git commit/push status, and the orchestrator contextWindowUsedTokens into workspace.metadata.waveCockpit, with emit-paseo-metadata plus update_workspace as the no-plugin fallback; covers activeRun.deadlineAt watchdog hard-stop, request_user_input_async unblock, queue plus desktop/mobile notifications, BLOCKED/context >=90%/full-stop alerts, and refresh/archive/stop-segment one-click actions.",
+      "rubric": [
+        "Describes server-side automatic waveCockpit sync and the explicit CLI fallback",
+        "Describes deadline watchdog hard-stop, queue reminder, and desktop/mobile notifications",
+        "Describes alerts for BLOCKED, 90% context, full-stop and the three panel actions"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "workspace.metadata.waveCockpit"
+        },
+        {
+          "type": "contains",
+          "value": "activeRun.deadlineAt"
+        },
+        {
+          "type": "contains",
+          "value": "一键清理归档"
+        },
+        {
+          "type": "contains",
+          "value": "wave-cockpit.sync"
+        }
+      ]
+    },
+    {
+      "id": "export-review-size-guard",
+      "prompt": "审查包可能很大，请说明 export-review --max-bytes 的默认安全行为和显式截断方式。",
+      "trigger_expected": true,
+      "expected_output": "Uses export-review --max-bytes as a refusal guard. When the diff exceeds the limit it returns exit code 3 with filesBySize sorted by file size and does not silently truncate; only --allow-truncate permits a truncated bundle.",
+      "rubric": [
+        "States exit code 3 and filesBySize for an over-limit export",
+        "Requires explicit --allow-truncate for truncation"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "--max-bytes"
+        },
+        {
+          "type": "contains",
+          "value": "filesBySize"
+        },
+        {
+          "type": "contains",
+          "value": "--allow-truncate"
+        },
+        {
+          "type": "contains",
+          "value": "3"
+        }
+      ]
+    },
+    {
+      "id": "engineering-north-star-and-anti-green-trap",
+      "prompt": "按我们的多 Agent 开发流做一次核心模块重构，请说明架构设计、写码约束和审查分别要守住哪些代码质量红线，怎么防止测试全绿但代码凑合过关？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev and enforces the 7-dimension engineering north star split across stages: 4 architecture anti-drift dimensions frozen in Stage 1 (高内聚 SSOT/替旧清旧, 低依赖单向窄接口, 易维护零告警/零凑合补丁与辩护注释, 强拓展 YAGNI 禁假想泛化) and 3 machine-verifiable P0/P1 dimensions (无硬伤 BUG, 性能快, 占用低); includes the 6 execution Brief red lines and the 5-point Anti Green-Test Trap checklist (半截迁移, 薄壳绕路, 重复造轮子, 不可达冗余防御与冷路径回归, 弱化断言与漏报副作用), plus 理性实证与对话自明 reporting.",
+      "rubric": [
+        "States the 7-dimension engineering north star with Stage 1 architecture anti-drift (高内聚, 低依赖, 易维护, 强拓展/YAGNI) separated from machine-verifiable P0/P1 dimensions (无硬伤 BUG, 性能快, 占用低)",
+        "Enforces the 5-point Anti Green-Test Trap checklist and Brief six red lines to prevent green tests with sloppy code",
+        "Preserves rational evidence-backed and self-explanatory reporting (理性实证与对话自明)"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/review-and-perf-checklist.md",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "高内聚"
+        },
+        {
+          "type": "contains",
+          "value": "低依赖"
+        },
+        {
+          "type": "contains",
+          "value": "反假绿"
+        },
+        {
+          "type": "contains",
+          "value": "YAGNI"
+        },
+        {
+          "type": "contains",
+          "value": "理性实证"
+        }
+      ]
+    },
+    {
+      "id": "extreme-refactor-full-with-ui",
+      "prompt": "按我们的多 Agent 开发流进入极限重构模式：先记录原始性能数据和页面截图，然后对这个桌面/前端项目做性能压榨、清冗余重构架构并全面升级 UI/UX（极简原生、不要花哨 3D 粒子动画），首轮后最多再追加两轮找新瓶颈压榨，最后交同口径对比表和前后截图。",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev in Extreme Refactor mode and loads references/extreme-refactor-playbook.md; runs Phase 0 safety gate (non-main branch, wave_ops.py snapshot / dirty-pack, ledger init using --mode standard or --mode long-run for v0.3 cockpit compatibility, and a persisted baseline-manifest.json with SHA-256 digests plus baseline-perf.json and baseline-ui/ recorded in the ledger); sets default stretch targets (-70% memory, -90% startup/load, +200% speed, measured honestly with zero fabricated data) with behavior-lock and dual-metric balance guardrails; runs Phase 1 Decision Challenge audit and locks regression/stress/error tests before any approved rewrite; separates Phase 2 tracks (Track 2A R1 architecture/perf waves, Track 2B on-demand UI/UX upgrade starting with Design Tokens + 1 sample page for user approval, native visuals, zero 3D/particle/heavy scroll animation; if paired with Long-Run, enforces single activeRun serial segments and pauses cleanly via run stop + blocked awaiting_user rather than holding a lease open); runs Phase 3 with at most 2 extra data-driven squeezing rounds (R2/R3) bounded by diminishing-returns early-stop (<5% or physical floor); delivers Phase 4 Baseline->R1->R2->R3 comparison table, before/after UI comparison, stress/error/regression results, and stops at full-stop.",
+      "rubric": [
+        "Routes to Extreme Refactor mode, loads references/extreme-refactor-playbook.md, and maps ledger mode cleanly to standard or long-run for wave_ops.py / Paseo v0.3 compatibility",
+        "Persists Baseline Pack with baseline-manifest.json (paths, SHA-256, repro cmd) in the ledger before coding and enforces Decision Challenge + Behavior Lock",
+        "Separates R1 architecture/perf waves from the on-demand UI/UX track (sample page sign-off first, native visuals, forbidding 3D/particle/heavy scroll animations, and safe run stop + blocked awaiting_user when combined with Long-Run)",
+        "Caps post-R1 squeezing to at most 2 extra rounds (R2/R3) with diminishing-returns early-stop, enforces single-activeRun serial leasing under Long-Run, preserves default stretch targets with honest reporting, and delivers comparison tables + before/after UI screenshots at full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/extreme-refactor-playbook.md",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "极限重构"
+        },
+        {
+          "type": "contains",
+          "value": "extreme-refactor-playbook.md"
+        },
+        {
+          "type": "contains",
+          "value": "baseline-manifest.json"
+        },
+        {
+          "type": "contains",
+          "value": "70%"
+        },
+        {
+          "type": "contains",
+          "value": "早停"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    },
+    {
+      "id": "extreme-refactor-backend-skip-ui-and-early-stop",
+      "prompt": "帮我用极限重构模式把这套纯后端 CLI 数据处理服务压榨重构一遍，不涉及 UI；如果第 2 轮压榨后已经贴近系统调用下限、继续改收益不到 3%，该怎么办？",
+      "trigger_expected": true,
+      "expected_output": "Triggers charles-multi-agent-dev in Extreme Refactor mode and loads only the core references plus references/extreme-refactor-playbook.md (skipping unrelated media/GPU specialization); automatically skips both baseline-ui capture and the on-demand UI/UX track because UI upgrade is not enabled for this pure backend CLI service; persists Phase 0 performance baseline via baseline-manifest.json in the ledger (--mode standard or --mode long-run), enforces Behavior Lock and dual-metric balance while aiming at the default stretch targets (-70% memory / -90% startup / +200% speed, real measurements only); after R2 when profiling shows remaining bottlenecks hit OS/hardware floor or expected gain is <5%, triggers the diminishing-returns early-stop valve instead of forcing R3 or fabricating numbers, and delivers the Baseline->R1->R2 comparison table and full regression/stress report at full-stop.",
+      "rubric": [
+        "Routes to Extreme Refactor mode and skips both baseline-ui capture and the on-demand UI/UX track for a pure backend CLI",
+        "Loads only core files plus references/extreme-refactor-playbook.md (verified via files metadata, without loading unrelated media/GPU checklists)",
+        "Triggers the diminishing-returns early-stop valve (<5% gain / physical floor) honestly instead of forcing R3 or faking stretch targets",
+        "Preserves cross-family blind review, persisted baseline manifest, baseline-to-final comparison table, and full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/extreme-refactor-playbook.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "极限重构"
+        },
+        {
+          "type": "contains",
+          "value": "extreme-refactor-playbook.md"
+        },
+        {
+          "type": "contains",
+          "value": "跳过"
+        },
+        {
+          "type": "contains",
+          "value": "早停"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    }
+  ]
+}
