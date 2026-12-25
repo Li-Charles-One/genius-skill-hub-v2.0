@@ -10,7 +10,8 @@ Run these when the user asks whether Lark CLI is available, or to locate the cau
 command -v lark-cli
 lark-cli --version
 lark-cli doctor
-lark-cli auth status
+lark-cli whoami
+lark-cli auth status --json --verify
 ```
 
 Interpretation:
@@ -18,7 +19,8 @@ Interpretation:
 - `command -v lark-cli` fails: report that the CLI is not installed or not in `PATH`. Do not install unless the user asks.
 - `lark-cli --version` succeeds: include the version when status is the user's goal.
 - `lark-cli doctor` fails: report the failing section and recommended CLI-provided fix.
-- `lark-cli auth status` fails or shows missing login: ask the user whether to start login. Do not start OAuth login silently.
+- `lark-cli whoami` shows the active effective identity (`user` vs `bot`), app, profile, and token status in one JSON call.
+- `lark-cli auth status --json --verify` fails or shows missing login: ask the user whether to start login. Do not start OAuth login silently.
 
 ## Profile Checks
 
@@ -26,7 +28,7 @@ If the machine uses multiple Lark apps, tenants, or identities, inspect profiles
 
 ```bash
 lark-cli profile list
-lark-cli config list
+lark-cli config show
 lark-cli auth list
 ```
 
@@ -52,6 +54,8 @@ Do not run these without explicit user approval because they may open browser au
 ```bash
 lark-cli config init
 lark-cli config init --new
+lark-cli profile use <name>
+lark-cli profile remove <name>
 lark-cli auth login
 lark-cli auth login --recommend
 lark-cli auth logout
