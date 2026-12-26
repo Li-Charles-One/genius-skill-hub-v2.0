@@ -48,8 +48,8 @@ Stage 0 一次性查 `list_hosts`、`list_profiles`、`inspect_provider` 缓存�
 
 ## 3. Paseo v0.3 驾驶舱、看板卫生与长跑租约
 
-- **实时可视化与归档**：每次 Stage/Wave 切换调用 `update_steps`；波次拓扑用 `mermaid` 围栏直绘；`create_agent` 必传规范 `title`（`[W1·Exec]` / `[W1·Review·Neon]`）与 `labels`（`wave`、`role`、`tier`）。初始化账本建议传 `--workspace-id <wks-id>` 绑定主工作区，避免同目录多会话串台。
-- **Paseo v0.3 自动同步与兜底**：安装 `paseo-wave-cockpit` v0.3 后，服务端钩子自动同步 `.git/wave-cockpit-ledger.json`、实时 Git 提交/推送状态和主控 `contextWindowUsedTokens` 到 `workspace.metadata.waveCockpit`（RPC：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`）。未安装时在关键节点运行 `python3 scripts/wave_ops.py ledger emit-paseo-metadata` 并调 `update_workspace(title, metadata)` 兜底。原子提交后主控立即 `archive_agent` 归档本波全部已结束子代理（面板「一键清理归档」只清未读已完成提醒，不替代主控收口归档）。
+- **实时可视化与归档**：每次 Stage/Wave 切换调用 `update_steps`；波次拓扑用 `mermaid` 围栏直绘；`create_agent` 必传规范 `title`（`[W1·Exec]` / `[W1·Review·Neon]`）与 `labels`（`wave`、`role`、`tier`）。接入驾驶舱的账本必须传 `--workspace-id <wks-id>` 绑定主工作区，跨仓场景还要保留显式账本路径，避免同目录多会话串台。
+- **Paseo v0.3 事件同步与兜底**：安装 `paseo-wave-cockpit` v0.3 后，服务端钩子、账本文件监听和定期看门狗会同步 `.git/wave-cockpit-ledger.json`、Git 提交/推送状态和主控 `contextWindowUsedTokens` 到 `workspace.metadata.waveCockpit`（RPC：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`）。Git 手动变更会在下一次事件、看门狗扫描或手动刷新后体现。未安装时在关键节点运行 `python3 scripts/wave_ops.py ledger emit-paseo-metadata` 并调 `update_workspace(title, metadata)` 兜底。原子提交后主控立即归档本波已结束且待处理的子代理，面板会先展示保护说明并要求确认。
 - **过夜看门狗与长跑硬边界**：看门狗盯紧 `activeRun.deadlineAt`，超时硬停 `running` 或解除 `request_user_input_async` 阻塞，向主控发 `queue` 提醒并推桌面/手机通知；`BLOCKED`、上下文 ≥90% 与 `full-stop` 自动通知。长跑严禁单次裸跑整夜 `persistent`，拆成 20–40 分钟小段，段末真实执行：
 
 ```text

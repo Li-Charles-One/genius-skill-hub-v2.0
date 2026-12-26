@@ -55,7 +55,7 @@ metadata:
 
 ## 共用前置门与五阶段闭环
 
-1. **共用前置门**：读目标仓 `AGENTS.md` / `CLAUDE.md` 与架构红线，确认不在 `main`；跑 `python3 <skill-dir>/scripts/wave_ops.py snapshot`（下文简写 `scripts/wave_ops.py`，位于本 skill 目录而非目标仓）。工作树脏时先判归属，相关 WIP 用 `dirty-pack` 无损冻结，写码只在隔离 worktree；冻结 `R1..Rn`，按需缓存 Paseo 能力，跑 `ledger init`（默认拒绝覆盖，重置才加 `--force`）。
+1. **共用前置门**：读目标仓 `AGENTS.md` / `CLAUDE.md` 与架构红线，确认不在 `main`；跑 `python3 <skill-dir>/scripts/wave_ops.py snapshot`（下文简写 `scripts/wave_ops.py`，位于本 skill 目录而非目标仓）。工作树脏时先判归属，相关 WIP 用 `dirty-pack` 无损冻结，写码只在隔离 worktree；冻结 `R1..Rn`，按需缓存 Paseo 能力，跑 `ledger init`（默认拒绝覆盖，重置才加 `--force`；接入 `paseo-wave-cockpit` 时必须传 `--workspace-id`）。
 2. **Stage 0–1 · 预扫与架构冻结**：主控先做 30 秒静态预扫（多域复杂才开按需 Scout），冻结架构防漂移 4 维与 `R1..Rn`，切分 2–5 波次；并行 worktree 的 `baseBranch` 必须传完整 `refs/heads/<feature-branch>`。
 3. **Stage 2 · 隔离写码与长跑租约**：1 波次 = 1 干净会话，按 6 段 Brief 模板（含六大红线）派发；派发后立即 `idle` 等通知；长跑小段挂租约与 `checkpoint --run`。
 4. **Stage 3 · 双轨验收、快照盲审与归档**：
@@ -75,9 +75,9 @@ metadata:
 
 ## Paseo v0.3 驾驶舱与看板卫生
 
-- **自动同步与兜底**：安装 `paseo-wave-cockpit` v0.3 后，极薄服务端钩子自动把 `.git/wave-cockpit-ledger.json`、实时 Git 提交/推送状态、主控真实 `contextWindowUsedTokens` 同步到 `workspace.metadata.waveCockpit`；未安装时用 `emit-paseo-metadata` + `update_workspace` 兜底。服务端 RPC 契约：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`。
+- **事件同步与兜底**：安装 `paseo-wave-cockpit` v0.3 后，服务端钩子、定期看门狗和账本文件监听会把 `.git/wave-cockpit-ledger.json`、Git 提交/推送状态、主控真实 `contextWindowUsedTokens` 同步到 `workspace.metadata.waveCockpit`。Git 手动变更通常会在下一次事件、看门狗扫描或手动刷新后体现；未安装时用 `emit-paseo-metadata` + `update_workspace` 兜底。服务端 RPC 契约：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`。
 - **过夜看门狗与通知**：盯紧 `activeRun.deadlineAt`，超时硬停 `running` 或解除 `request_user_input_async` 阻塞，向主控发 `queue` 提醒并推桌面/手机通知；`BLOCKED`、上下文 ≥90% 或 `full-stop` 自动通知。面板支持刷新、「一键清理归档」和「停止当前段」。
-- **看板卫生**：每阶段切换调 `update_steps`；`create_agent` 必传规范短 `title` 和 `labels`（`wave`/`role`/`tier`）；每波提交后立刻 `archive_agent`；波次拓扑用 `mermaid` 直绘。
+- **看板卫生**：每阶段切换调 `update_steps`；`create_agent` 必传规范短 `title` 和 `labels`（`wave`/`role`/`tier`）；每波提交后立刻归档已结束且待处理的子代理，运行中、主控和当前调用会话保持保护；波次拓扑用 `mermaid` 直绘。
 
 ## Gotchas
 
