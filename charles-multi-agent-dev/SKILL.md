@@ -2,7 +2,7 @@
 name: charles-multi-agent-dev
 description: "Charles 个人多 Agent 协作开发流（七维工程北极星分阶段主责 + 快速/标准/分段长任务/极限重构四模式 + 确定性快照与持久化账本/租约 + Paseo v0.3 驾驶舱 + 纯双家族跨家族盲审）。用户说「用多 Agent 开发」「按多 Agent 流程来」「拆分波次让 Codex 干」「派给 Codex CLI 执行，你来 review 和优化」「把大重构拆成波次派发」「跨工作区/跨仓库联调开发」「长时间无人值守编程」「极限重构」「性能压榨重构」「全面架构与体验重构」「按我们的多 Agent 协作经验干」，或发起大型重构、跨模块功能、性能优化和逻辑修复时使用。不要用于纯文案、错别字、简单问答、纯调研、主机或 VPN 巡检、管理 Paseo 宿主机与定时任务、单次外部第二意见或整包转交不再审收。"
 metadata:
-  version: "3.2.0"
+  version: "3.2.1"
 ---
 
 # Charles Multi-Agent Dev
@@ -50,8 +50,8 @@ metadata:
 | 角色 | 路由与档位 | 核心职责 | 严禁越界 |
 |---|---|---|---|
 | **主控** | `Gemini 4 Neon`（上下文上限 **300K** 强制交接） | 前置门、30 秒预扫、Stage 1 架构冻结、持久化账本与 Paseo 同步、双轨验收、主控调优、盲审去重、原子 commit、归档回收 | 自写逻辑或 Stage 3 实质调优未补跨家族审直接交付；并行共用目录；自合 `main`/推远端/自建 PR/改 `.agent-memory/` |
-| **执行层** | `codex/gpt-6.3-astra`（80% `high`，15% 高耦合 `max`，窗口 **`258.4K`** 控 **`≤180K–200K`**；轻波次/静态摸底可选 `opencode`） | 干净会话按契约与实证符号精练写码、定向测与取证；机械修复（≤5 次）与逻辑返工（≤2 轮）分离 | 凭记忆猜签名；调用 `asyncQuestions`/`request_user_input` 挂起等人；越界写入或白名单外漫游；吞告警、凑合补丁、弱化断言；擅跑全量套件；自 `commit`/`merge`/`push` |
-| **盲审 / 会诊** | **普通单审（80%）**：Codex 写 → `antigravity/gemini-4-neon (xhigh)`；Neon 自写/调优 → `codex/gpt-6.3-astra (high)`（复杂升 `max`）<br>**高危并行双审（Top 20%）**：仅限并发锁或状态机、异步取消、安全权限或沙箱、持久化或迁移、跨仓破坏性协议 5 类白名单，派 Neon `xhigh` + Codex `high`（极深底层并发/锁升 `max`） | 只读审变更包或只读快照，强制紧凑输出（只报 P0/P1，每条 ≤5 行，无硬伤写 `LGTM`）；阻断时正常结束输出 `BLOCKED` | 改文件或跑副作用命令；长篇散文暴走；挑 P3 风格洁癖或重翻已裁决旧账 |
+| **执行层** | `codex/gpt-6.3-astra`（80% `high`，15% 高耦合 `max`，统一 `modeId: "full-access"`，窗口 **`258.4K`** 控 **`≤180K–200K`**；轻波次/静态摸底可选 `opencode`，须先确认无权限弹窗否则退回 Codex `full-access`） | 干净会话按契约与实证符号精练写码、定向测与取证；机械修复（≤5 次）与逻辑返工（≤2 轮）分离 | 凭记忆猜签名；调用 `asyncQuestions`/`request_user_input` 挂起等人；越界写入或白名单外漫游；吞告警、凑合补丁、弱化断言；擅跑全量套件；自 `commit`/`merge`/`push` |
+| **盲审 / 会诊 / Scout** | **普通单审（80%）**：Codex 写 → `antigravity/gemini-4-neon (xhigh, full-access)`；Neon 自写/调优 → `codex/gpt-6.3-astra (high, full-access)`（复杂升 `max`）<br>**高危并行双审（Top 20%）**：仅限并发锁或状态机、异步取消、安全权限或沙箱、持久化或迁移、跨仓破坏性协议 5 类白名单，派 Neon `xhigh` + Codex `high`（极深底层并发/锁升 `max`），均显式 `modeId: "full-access"` | 只读审变更包/只读快照或只读摸底，强制紧凑输出（盲审只报 P0/P1，每条 ≤5 行，无硬伤写 `LGTM`）；阻断时正常结束输出 `BLOCKED` | 改文件或跑副作用命令；长篇散文暴走；挑 P3 风格洁癖或重翻已裁决旧账 |
 
 ## 共用前置门与五阶段闭环
 
@@ -83,6 +83,7 @@ metadata:
 
 - 用 `create_heartbeat(maxRuns: 1)` 唤醒主控并用 `cancel_agent` 或 `paseo agent stop` 停止执行者；`create_schedule` 会创建新 Agent，不会唤醒当前主控。
 - Codex 实测窗口为 `258.4K`，单会话控制在 `≤180K–200K`；`verify` 和高危只读快照才是防误改硬门。
+- **全员零权限卡死**：经 Paseo 派发的任何 `antigravity` / `codex` 子代理（执行、Scout、盲审、会诊）**一律显式传 `settings.modeId: "full-access"`**（CLI 传 `--mode full-access`），禁省略或选用 `default`/`accept-edits`/`auto`/`plan` 触发权限审批弹窗阻塞；其他 provider 须先 `inspect_provider` 确认无人值守不弹窗（如 `opencode` 无 `full-access`，可能弹审批时退回 Codex `full-access`）。只读防误改靠 Prompt 禁令 + `verify` + `--readonly-snapshot` 物理隔离，不靠权限弹窗。
 - 禁止 `asyncQuestions`、`request_user_input` 和本地长后台任务阻塞过夜波次或 Paseo 通知队列；用 `BLOCKED`、租约和 checkpoint 结束本段。
 - Long-Run 禁止单次裸跑整夜 `persistent`；机械修复最多 5 次与逻辑返工最多 2 轮分开计数，同波次逻辑返工最多 2 轮。安全回退仅限初始干净且独占的 worktree。
 
