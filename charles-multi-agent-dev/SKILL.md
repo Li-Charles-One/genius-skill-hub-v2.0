@@ -81,7 +81,8 @@ metadata:
 
 ## Gotchas
 
-- 用 `create_heartbeat(maxRuns: 1)` 唤醒主控并用 `cancel_agent` 或 `paseo agent stop` 停止执行者；`create_schedule` 会创建新 Agent，不会唤醒当前主控。
+- `create_heartbeat` 由 Paseo 调度服务写入 `$PASEO_HOME/schedules/*.json` 并在启动时恢复，心跳是 daemon background work 且 `countsAsRunning: false`。本地 Timer 不等价于 Paseo 心跳，也不是订阅恢复依据。
+- 重启后先查 `list_agents` 与 `list_agent_subscriptions`，缺订阅就补 `subscribe_agent`，对被置为 `idle`/`closed` 的未完成代理再发恢复提示。订阅表本身是 SQLite durable store，不能把一次 `subscriptions_count=0` 当成纯内存清空的普遍规则。
 - Codex 实测窗口为 `258.4K`，单会话控制在 `≤180K–200K`；`verify` 和高危只读快照才是防误改硬门。
 - **全员零权限卡死**：经 Paseo 派发的任何 `antigravity` / `codex` 子代理（执行、Scout、盲审、会诊）**一律显式传 `settings.modeId: "full-access"`**（CLI 传 `--mode full-access`），禁省略或选用 `default`/`accept-edits`/`auto`/`plan` 触发权限审批弹窗阻塞；其他 provider 须先 `inspect_provider` 确认无人值守不弹窗（如 `opencode` 无 `full-access`，可能弹审批时退回 Codex `full-access`）。只读防误改靠 Prompt 禁令 + `verify` + `--readonly-snapshot` 物理隔离，不靠权限弹窗。
 - 禁止 `asyncQuestions`、`request_user_input` 和本地长后台任务阻塞过夜波次或 Paseo 通知队列；用 `BLOCKED`、租约和 checkpoint 结束本段。

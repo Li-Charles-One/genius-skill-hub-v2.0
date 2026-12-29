@@ -35,6 +35,8 @@
 
 Stage 0 一次性查 `list_hosts`、`list_profiles`、`inspect_provider` 缓存本轮（核实各目标 provider 的 `isUnattended: true` 模式，确认 `antigravity`/`codex` 均用 `modeId: "full-access"`）。`create_agent` 必传 `title`（≤60 字符）、`provider`、`initialPrompt`（非 `prompt`），并传 `labels` 与 `settings`（含 `modeId` 与 `thinkingOptionId`）。派发后主控立即 `idle` 等通知（禁挂本地 `schedule` 或长后台进程，防阻塞 Paseo 通知队列）；禁止执行层用 `send_agent_prompt` 发常规交接。
 
+若收到 Paseo restart notice，先查 `list_agents` 和 `list_agent_subscriptions`。缺订阅时补 `subscribe_agent`，对重启后显示 `idle`/`closed` 且未完成的代理显式发送恢复提示。Paseo 原生 `create_heartbeat` 已落盘到 `$PASEO_HOME/schedules/*.json`，可作为巡检兜底；本地 Timer 不承担订阅恢复。
+
 | 动作 | Paseo MCP 工具（首选） | Paseo CLI 降级命令 |
 |---|---|---|
 | 创建隔离 worktree | `create_workspace(isolation:"worktree", mode:"branch-off", branchName, baseBranch:"refs/heads/...")` | `paseo workspace create --isolation worktree --mode branch-off --new-branch <b1> --base refs/heads/<b0>` |
