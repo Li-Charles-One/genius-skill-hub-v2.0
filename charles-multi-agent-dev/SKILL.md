@@ -2,7 +2,7 @@
 name: charles-multi-agent-dev
 description: "Charles 个人多 Agent 协作开发流（七维工程北极星分阶段主责 + 快速/标准/分段长任务/极限重构四模式 + 确定性快照与持久化账本/租约 + Paseo 驾驶舱原生工具与护栏 + 纯双家族跨家族盲审）。用户说「用多 Agent 开发」「按多 Agent 流程来」「拆分波次让 Codex 干」「派给 Codex CLI 执行，你来 review 和优化」「把大重构拆成波次派发」「跨工作区/跨仓库联调开发」「长时间无人值守编程」「极限重构」「性能压榨重构」「全面架构与体验重构」「按我们的多 Agent 协作经验干」，或发起大型重构、跨模块功能、性能优化和逻辑修复时使用。不要用于纯文案、错别字、简单问答、纯调研、主机或 VPN 巡检、管理 Paseo 宿主机与定时任务、单次外部第二意见或整包转交不再审收。"
 metadata:
-  version: "3.3.0"
+  version: "3.4.0"
 ---
 
 # Charles Multi-Agent Dev
@@ -16,7 +16,7 @@ metadata:
 | **快速模式（Fast）** | 1–3 个文件的可控逻辑改动/小修 | 前置门 → 直接写码与定向测 → `snapshot` → 1 轮跨家族内联单审 → 实质修补做 1 轮 `B→C` 差量审 → `full-stop` |
 | **标准波次（Standard）** | 跨模块功能、重构、性能调优、跨仓联调 | 前置门 → 30 秒预扫或按需 Scout → Stage 1 冻结架构与波次 → Stage 2 写码 → Stage 3 双轨验收、分层盲审与 `archive_agent` 回收 → Stage 4–5 → `full-stop` |
 | **分段长任务（Long-Run）** | 数小时或过夜无人值守任务 | **禁单次裸跑整夜 `persistent`**；每段 20–40 分钟 + 租约 → 自动测 → `checkpoint --run` → 新会话接力；主控上下文达 **300K** 强制交接 |
-| **极限重构（Extreme）** | 存量项目全量架构清债、极限性能压榨与按需 UI 升级（允许质疑并重写旧决策） | 按 `references/extreme-refactor-playbook.md` 执行：前置门（账本按常规/长跑用 `standard`/`long-run` 兼容驾驶舱）+ 持久化性能/按需 UI 基线清单入账 → 决策逆向审计与契约锁 → R1 架构/性能重构（+ 按需 UI 赛道，先冻样板页）→ 最多追加 2 轮数据驱动压榨（R2/R3，触下限或收益 `<5%` 早停）→ 同口径前后总账 → `full-stop`（长耗时叠加 `Long-Run` 单活跃租约串行切片） |
+| **极限重构（Extreme）** | 存量项目全量架构清债、极限性能压榨与按需 UI 升级（允许质疑并重写旧决策） | 按 `references/extreme-refactor-playbook.md` 执行：前置门（Schema v3 原生 `--mode extreme`，旧 v2 驾驶舱可显式 `--schema-version 2` 兼容）+ 持久化性能/按需 UI 基线清单入账 → 决策逆向审计与契约锁 → R1 架构/性能重构（+ 按需 UI 赛道，先冻样板页）→ 最多追加 2 轮数据驱动压榨（R2/R3，触下限或收益 `<5%` 早停）→ 同口径前后总账 → `full-stop`（长耗时叠加 `Long-Run` 单活跃租约串行切片） |
 
 - **退出阀与底线**：0→1 未验证探索原型（无稳定功能与基线）不适用极限重构与标准多波次，立即启用退出阀退回单 Agent 先做到 85% 验证方向；纯文案/错别字/注释等零逻辑改动免审。
 
@@ -63,7 +63,7 @@ metadata:
 - `references/standalone-cli-fallback.md`：无插件 / 独立 CLI 环境下的 `wave_ops.py` 与 `paseo` CLI 完整命令兜底。
 - `references/domain-media-perf.md`：音视频、实时渲染、GPU 与 `.app` 量化判据（按需加载）。
 - `references/extreme-refactor-playbook.md`：极限重构模式专属手册（按需加载）。
-- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`、`run`、`selftest`（19 项）。
+- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve` 与审计门禁）、`run`、`selftest`（24 项）。
 - `evals/evals.json`：模式、账本、租约、双环境工具/兜底、驾驶舱与负触发评测集。
 
 ## Output Standard

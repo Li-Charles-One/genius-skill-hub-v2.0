@@ -25,7 +25,9 @@
 ### 初始化与元数据同步兜底
 ```text
 python3 scripts/wave_ops.py snapshot --repo <repo>
-python3 scripts/wave_ops.py ledger init --repo <repo> --goal "<goal>" --mode standard --workspace-id <wks-id> [--orchestrator-id <id>]
+python3 scripts/wave_ops.py ledger init --repo <repo> --goal "<goal>" --mode standard|fast|long-run|extreme --workspace-id <wks-id> [--orchestrator-id <id>] [--schema-version 3]
+python3 scripts/wave_ops.py ledger migrate --repo <repo> --to-version 3|2 [--force] [--override-actor "<actor>" --override-reason "<reason>"]
+python3 scripts/wave_ops.py ledger approve --repo <repo> --decision approved|rejected|changes_requested --actor "<actor>" --reason "<reason>" [--scope full-stop|wave|override] [--expected-revision <rev>]
 python3 scripts/wave_ops.py ledger emit-paseo-metadata --repo <repo>
 ```
 - `ledger init` 默认拒绝覆盖已有账本（重置须加 `--force`）；接入驾驶舱时必须传 `--workspace-id`，跨仓场景保留显式 `--file`。
@@ -53,4 +55,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 含 19 项故障注入，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、12 类锁文件失效、幂等 `run stop` 与进程组超时清理。
+- `selftest` 含 24 项故障注入，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、12 类锁文件失效、幂等 `run stop`、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批。

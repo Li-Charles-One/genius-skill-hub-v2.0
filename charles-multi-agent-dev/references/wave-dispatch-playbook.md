@@ -27,7 +27,7 @@
 
 - **实时可视化与归档**：每次 Stage/Wave 切换调 `update_steps`；波次拓扑用 `mermaid` 直绘；子代理规范短标题（`[W1·Exec]` / `[W1·Review·Neon]`）与 `labels`（`wave`/`role`/`tier`）。账本必须绑定 `--workspace-id`（`wave_ledger(action:"init")` 自动补齐），跨仓保留显式 `ledgerPath`。原子提交后立即 `archive_agent` 清理看板，面板「一键清理归档」会先保护运行中/主控/当前会话。
 - **插件工具与护栏闭环（`paseo-wave-cockpit`）**：
-  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒）、`wave_status`（账本/Git/返工预算 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint --run` 与 `run start/heartbeat/reconcile/stop`）。写操作成功后立即刷新 `workspace.metadata.waveCockpit`。
+  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒）、`wave_status`（账本/Git/返工预算 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`/`migrate`/`approve`）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint --run` 与 `run start/heartbeat/reconcile/stop`）。写操作成功后立即刷新 `workspace.metadata.waveCockpit`。
   - 过夜看门狗与两道护栏：看门狗盯紧 `activeRun.deadlineAt`，超时硬停代理、先幂等落盘 `timed_out` 再唤醒主控与推通知（`BLOCKED`/上下文 ≥90%/`full-stop` 自动通知）；`agent.permission.before` 自动拦截受管无人值守子代理的 `request_user_input_async` 等交互提问；`workspace.archive.before` 对活跃租约与未推送 `full-stop` 交付弹出归档警告。
   - 无插件环境使用 `references/standalone-cli-fallback.md` 中的 `emit-paseo-metadata` + `update_workspace`、`create_heartbeat` 与 `wave_ops.py` CLI 兜底。
 - **长跑硬边界**：严禁单次裸跑整夜 `persistent`，拆成 20–40 分钟小段并挂 `wave_run_ops(action:"start")` 租约（必填 `agentId`，跨 worktree 必填 `workspaceId`），段末真跑 `wave_run_ops(action:"checkpoint", runCmd:"...")`（独立进程组超时保护 + 12 类锁文件缓存，失败清旧缓存）；主控上下文到 **300K** 落盘交接包（`wave_status(includeHandoffPack:true)`）并换新主控。`reconcile` 遇超时或树漂移返回退出码 `2` 并置波次 `blocked`。

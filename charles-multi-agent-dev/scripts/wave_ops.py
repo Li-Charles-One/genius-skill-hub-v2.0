@@ -31,6 +31,44 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
+DEFAULT_INIT_SCHEMA_VERSION = 3
+ALLOWED_MODES = ("fast", "standard", "long-run", "extreme")
+ALLOWED_APPROVAL_DECISIONS = ("approved", "rejected", "changes_requested")
+ALLOWED_APPROVAL_SCOPES = ("full-stop", "wave", "override")
+MAX_REPAIR_ROUNDS = 2
+MAX_DELTA_REVIEWS = 1
+POLICY_VIOLATION_EXIT = 4
+_KNOWN_LEDGER_TOP_LEVEL_KEYS = frozenset({
+    "schemaVersion",
+    "ownerWorkspaceId",
+    "revision",
+    "project",
+    "goal",
+    "mode",
+    "branch",
+    "baselineSha",
+    "stage",
+    "status",
+    "createdAt",
+    "updatedAt",
+    "activeRun",
+    "runHistory",
+    "health",
+    "orchestrator",
+    "waves",
+    "checkpoints",
+    "extreme",
+    "uiApproval",
+    "approvals",
+    "auditLog",
+})
+
+
+class PolicyViolationError(RuntimeError):
+    """Raised when a Schema v3 mechanical gate or audit invariant is violated."""
+
+
 def run_git(
     repo: Path,
     args: list[str],
@@ -504,24 +542,217 @@ def _default_health() -> dict[str, Any]:
 
 
 def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
-    """Upgrade v1 data in memory while preserving all existing values."""
-    data.setdefault("schemaVersion", 2)
-    data["schemaVersion"] = 2
+    """Normalize defaults in-place while preserving schemaVersion and all unknown fields."""
+    raw_version = data.get("schemaVersion")
+    if raw_version is None:
+        has_v2_keys = any(k in data for k in ("ownerWorkspaceId", "activeRun", "runHistory", "health"))
+        version = 2 if has_v2_keys else 1
+        data["schemaVersion"] = version
+    else:
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
+            raise ValueError(f"Invalid schemaVersion: {raw_version!r}")
+        version = raw_version
     data["ownerWorkspaceId"] = (data.get("ownerWorkspaceId") or "").strip() or None
     data.setdefault("revision", 0)
     data.setdefault("activeRun", None)
     data.setdefault("runHistory", [])
     health = data.setdefault("health", {})
-    for key, value in _default_health().items():
-        health.setdefault(key, value)
+    if isinstance(health, dict):
+        for key, value in _default_health().items():
+            health.setdefault(key, value)
     for wave in data.setdefault("waves", []):
-        wave.setdefault("lastVerifiedTree", None)
-        wave.setdefault("lastVerifiedCmd", None)
-        wave.setdefault("lastVerifiedExitCode", None)
-        wave.setdefault("pushed", None)
-        wave.setdefault("deadlineAt", None)
+        if isinstance(wave, dict):
+            wave.setdefault("lastVerifiedTree", None)
+            wave.setdefault("lastVerifiedCmd", None)
+            wave.setdefault("lastVerifiedExitCode", None)
+            wave.setdefault("pushed", None)
+            wave.setdefault("deadlineAt", None)
     data.setdefault("checkpoints", [])
+    if version >= 3:
+        data.setdefault("extreme", None)
+        data.setdefault("uiApproval", None)
+        data.setdefault("approvals", [])
+        data.setdefault("auditLog", [])
     return data
+
+
+def _require_non_empty(value: str | None, field_name: str) -> str:
+    trimmed = (value or "").strip()
+    if not trimmed:
+        raise ValueError(f"{field_name} must be non-empty")
+    return trimmed
+
+
+def _append_audit_entry(
+    data: dict[str, Any],
+    *,
+    action: str,
+    actor: str,
+    reason: str,
+    wave_id: str | None = None,
+    scope: str | None = None,
+    decision: str | None = None,
+    violations: list[str] | None = None,
+    target_revision: int | None = None,
+    applied_revision: int | None = None,
+    entry_id: str | None = None,
+    at: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": entry_id or uuid.uuid4().hex,
+        "at": at or utc_now(),
+        "action": action,
+        "actor": _require_non_empty(actor, "actor"),
+        "reason": _require_non_empty(reason, "reason"),
+    }
+    if wave_id is not None:
+        entry["waveId"] = wave_id
+    if scope is not None:
+        entry["scope"] = scope
+    if decision is not None:
+        entry["decision"] = decision
+    if violations:
+        entry["violations"] = list(violations)
+    if target_revision is not None:
+        entry["targetRevision"] = target_revision
+    if applied_revision is not None:
+        entry["appliedRevision"] = applied_revision
+    data.setdefault("auditLog", []).append(entry)
+    return entry
+
+
+def _collect_wave_policy_violations(
+    wave_id: str,
+    *,
+    status: str,
+    snapshot_verified: bool,
+    p0: int,
+    p1: int,
+    repair_count: int = 0,
+    delta_review_count: int = 0,
+    check_completion_gate: bool = False,
+) -> list[str]:
+    violations: list[str] = []
+    if repair_count > MAX_REPAIR_ROUNDS:
+        violations.append(
+            f"wave '{wave_id}' repairCount ({repair_count}) exceeds budget ({MAX_REPAIR_ROUNDS})"
+        )
+    if delta_review_count > MAX_DELTA_REVIEWS:
+        violations.append(
+            f"wave '{wave_id}' deltaReviewCount ({delta_review_count}) exceeds budget ({MAX_DELTA_REVIEWS})"
+        )
+    if check_completion_gate and status in {"committed", "done"}:
+        if not snapshot_verified:
+            violations.append(
+                f"cannot mark wave '{wave_id}' as '{status}' before snapshotVerified is true"
+            )
+        if p0 > 0 or p1 > 0:
+            violations.append(
+                f"cannot mark wave '{wave_id}' as '{status}' with unresolved P0/P1 findings (p0={p0}, p1={p1})"
+            )
+    return violations
+
+
+def _is_verified_bool(value: Any) -> bool:
+    """Strictly require JSON boolean true for snapshotVerified (never treat non-empty strings like 'false' as True)."""
+    return value is True
+
+
+def _collect_ledger_completion_violations(data: dict[str, Any], target_status: str) -> list[str]:
+    if target_status not in {"committed", "done", "full-stop"}:
+        return []
+    violations: list[str] = []
+    for wave in data.get("waves", []):
+        if not isinstance(wave, dict):
+            continue
+        wave_id = str(wave.get("id") or "unknown")
+        wave_status = str(wave.get("status") or "pending")
+        findings = wave.get("findings") if isinstance(wave.get("findings"), dict) else {}
+        p0 = int(findings.get("p0", 0) or 0)
+        p1 = int(findings.get("p1", 0) or 0)
+        verified = _is_verified_bool(wave.get("snapshotVerified"))
+        if wave_status not in {"committed", "done"}:
+            violations.append(
+                f"cannot mark ledger as '{target_status}' while wave '{wave_id}' is '{wave_status}'"
+            )
+        if not verified:
+            violations.append(
+                f"cannot mark ledger as '{target_status}' while wave '{wave_id}' snapshotVerified is false"
+            )
+        if p0 > 0 or p1 > 0:
+            violations.append(
+                f"cannot mark ledger as '{target_status}' while wave '{wave_id}' has unresolved P0/P1 findings (p0={p0}, p1={p1})"
+            )
+    return violations
+
+
+def _collect_migration_v3_violations(data: dict[str, Any]) -> list[str]:
+    violations: list[str] = []
+    for wave in data.get("waves", []):
+        if not isinstance(wave, dict):
+            continue
+        wave_id = str(wave.get("id") or "unknown")
+        wave_status = str(wave.get("status") or "pending")
+        findings = wave.get("findings") if isinstance(wave.get("findings"), dict) else {}
+        violations.extend(
+            _collect_wave_policy_violations(
+                wave_id,
+                status=wave_status,
+                snapshot_verified=_is_verified_bool(wave.get("snapshotVerified")),
+                p0=int(findings.get("p0", 0) or 0),
+                p1=int(findings.get("p1", 0) or 0),
+                repair_count=int(wave.get("repairCount", 0) or 0),
+                delta_review_count=int(wave.get("deltaReviewCount", 0) or 0),
+                check_completion_gate=(wave_status in {"committed", "done"}),
+            )
+        )
+    ledger_status = str(data.get("status") or "")
+    if ledger_status in {"committed", "done", "full-stop"}:
+        for item in _collect_ledger_completion_violations(data, ledger_status):
+            if item not in violations:
+                violations.append(item)
+    return violations
+
+
+def _require_audited_override(violations: list[str], args: argparse.Namespace) -> tuple[str, str]:
+    override_actor = (getattr(args, "override_actor", None) or "").strip()
+    override_reason = (getattr(args, "override_reason", None) or "").strip()
+    if not override_actor or not override_reason:
+        raise PolicyViolationError(
+            "; ".join(violations)
+            + " (provide both --override-actor and --override-reason for audited override)"
+        )
+    return override_actor, override_reason
+
+
+def _build_extreme_state(
+    existing: Any,
+    *,
+    round_label: str | None = None,
+    max_rounds: int | None = None,
+    baseline_note: str | None = None,
+    ui_track: bool | None = None,
+    enabled: bool = False,
+) -> dict[str, Any] | None:
+    has_updates = any(v is not None for v in (round_label, max_rounds, baseline_note, ui_track))
+    if not enabled and not has_updates:
+        return existing if isinstance(existing, dict) else None
+    state: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    state.setdefault("round", "R1")
+    state.setdefault("maxRounds", 3)
+    state.setdefault("baselineNote", None)
+    state.setdefault("uiTrack", None)
+    if round_label is not None:
+        state["round"] = round_label.strip() or state["round"]
+    if max_rounds is not None:
+        if max_rounds < 1:
+            raise ValueError("--extreme-max-rounds must be >= 1")
+        state["maxRounds"] = max_rounds
+    if baseline_note is not None:
+        state["baselineNote"] = baseline_note.strip() or None
+    if ui_track is not None:
+        state["uiTrack"] = ui_track
+    return state
 
 
 def load_ledger(path: Path) -> dict[str, Any]:
@@ -866,6 +1097,24 @@ def cmd_ledger(args: argparse.Namespace) -> int:
 
     if args.ledger_action == "init":
         old_revision = 0
+        schema_version = getattr(args, "schema_version", None)
+        if schema_version is None:
+            schema_version = DEFAULT_INIT_SCHEMA_VERSION
+        if schema_version not in (2, 3):
+            raise ValueError(f"Unsupported init schemaVersion: {schema_version} (expected 2 or 3)")
+        if args.mode not in ALLOWED_MODES:
+            raise ValueError(f"Invalid mode: {args.mode}")
+        if args.mode == "extreme" and schema_version < 3:
+            raise ValueError("mode 'extreme' requires schemaVersion >= 3")
+        extreme_ui_track = _parse_bool(getattr(args, "extreme_ui_track", None))
+        extreme_state = _build_extreme_state(
+            None,
+            round_label=getattr(args, "extreme_round", None),
+            max_rounds=getattr(args, "extreme_max_rounds", None),
+            baseline_note=getattr(args, "extreme_baseline", None),
+            ui_track=extreme_ui_track,
+            enabled=(args.mode == "extreme"),
+        )
         if ledger_path.exists() and not getattr(args, "force", False):
             raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
         if ledger_path.exists():
@@ -875,7 +1124,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 old_revision = 0
         snap = compute_snapshot(resolve_repo(args.repo)) if args.repo or not args.file else {}
         data: dict[str, Any] = {
-            "schemaVersion": 2,
+            "schemaVersion": schema_version,
             "ownerWorkspaceId": (getattr(args, "workspace_id", None) or "").strip() or None,
             "revision": old_revision,
             "project": args.project or (Path(snap["repo"]).name if snap.get("repo") else ""),
@@ -899,6 +1148,11 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             "createdAt": utc_now(),
             "updatedAt": utc_now(),
         }
+        if schema_version >= 3:
+            data["extreme"] = extreme_state
+            data["uiApproval"] = None
+            data["approvals"] = []
+            data["auditLog"] = []
         with _ledger_lock(ledger_path):
             if ledger_path.exists() and not getattr(args, "force", False):
                 raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
@@ -924,8 +1178,8 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         git_info = compute_git_delivery(target_repo)
         health = dict(data.get("health", _default_health()))
         health["gitError"] = git_info.get("error")
-        compact = {
-            "schemaVersion": 2,
+        compact: dict[str, Any] = {
+            "schemaVersion": data.get("schemaVersion", 2),
             "ownerWorkspaceId": data.get("ownerWorkspaceId"),
             "ledgerPath": str(ledger_path),
             "repoPath": str(target_repo),
@@ -945,6 +1199,14 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             "waves": data.get("waves", []),
             "checkpoints": data.get("checkpoints", [])[-8:],
         }
+        if int(data.get("schemaVersion", 2)) >= 3:
+            compact["extreme"] = data.get("extreme")
+            compact["uiApproval"] = data.get("uiApproval")
+            compact["approvals"] = (data.get("approvals") or [])[-10:]
+            compact["auditLog"] = (data.get("auditLog") or [])[-20:]
+        for key, value in data.items():
+            if key not in _KNOWN_LEDGER_TOP_LEVEL_KEYS and key not in compact:
+                compact[key] = value
         print(json.dumps({"waveCockpit": compact}, ensure_ascii=False, indent=2))
         return 0
 
@@ -996,6 +1258,19 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
             if args.status is not None and args.status not in allowed:
                 raise ValueError(f"Invalid ledger status: {args.status}")
+            override_violations: list[str] = []
+            override_creds: tuple[str, str] | None = None
+            if int(data.get("schemaVersion", 2)) >= 3 and args.status in {"committed", "done", "full-stop"}:
+                override_violations = _collect_ledger_completion_violations(data, args.status)
+                if override_violations:
+                    override_creds = _require_audited_override(override_violations, args)
+            new_mode = getattr(args, "mode", None)
+            if new_mode is not None:
+                if new_mode not in ALLOWED_MODES:
+                    raise ValueError(f"Invalid mode: {new_mode}")
+                if new_mode == "extreme" and int(data.get("schemaVersion", 2)) < 3:
+                    raise PolicyViolationError("mode 'extreme' requires schemaVersion >= 3 (run 'ledger migrate --to-version 3' first)")
+                data["mode"] = new_mode
             if args.stage is not None:
                 data["stage"] = args.stage
             if args.status is not None:
@@ -1003,6 +1278,27 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             workspace_id = (getattr(args, "workspace_id", None) or "").strip() or None
             if workspace_id:
                 data["ownerWorkspaceId"] = workspace_id
+            extreme_ui_track = _parse_bool(getattr(args, "extreme_ui_track", None))
+            has_extreme_args = any(
+                v is not None
+                for v in (
+                    getattr(args, "extreme_round", None),
+                    getattr(args, "extreme_max_rounds", None),
+                    getattr(args, "extreme_baseline", None),
+                    extreme_ui_track,
+                )
+            )
+            if has_extreme_args or new_mode == "extreme":
+                if int(data.get("schemaVersion", 2)) < 3:
+                    raise PolicyViolationError("extreme metadata requires schemaVersion >= 3")
+                data["extreme"] = _build_extreme_state(
+                    data.get("extreme"),
+                    round_label=getattr(args, "extreme_round", None),
+                    max_rounds=getattr(args, "extreme_max_rounds", None),
+                    baseline_note=getattr(args, "extreme_baseline", None),
+                    ui_track=extreme_ui_track,
+                    enabled=(data.get("mode") == "extreme"),
+                )
             orch = data.setdefault("orchestrator", {})
             if args.orchestrator_id is not None:
                 orch["agentId"] = args.orchestrator_id
@@ -1012,17 +1308,214 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 orch["contextLimitTokens"] = args.context_limit
             if args.handoff_inc:
                 orch["handoffCount"] = int(orch.get("handoffCount", 0)) + 1
+            audit_entry = None
+            if override_violations and override_creds is not None:
+                audit_entry = _append_audit_entry(
+                    data,
+                    action="override",
+                    actor=override_creds[0],
+                    reason=override_creds[1],
+                    scope="override",
+                    violations=override_violations,
+                )
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "ledgerPath": str(ledger_path), "stage": data["stage"], "status": data["status"]}, ensure_ascii=False, indent=2))
+            out_state: dict[str, Any] = {
+                "ok": True,
+                "ledgerPath": str(ledger_path),
+                "stage": data["stage"],
+                "status": data["status"],
+                "mode": data.get("mode"),
+            }
+            if audit_entry is not None:
+                out_state["overrideAudit"] = audit_entry
+            print(json.dumps(out_state, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.ledger_action == "migrate":
+            to_version = int(args.to_version)
+            if to_version not in (2, 3):
+                raise ValueError(f"Unsupported migration target version: {to_version} (expected 2 or 3)")
+            from_version = int(data.get("schemaVersion", 1))
+            if from_version == to_version:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "migrated": False,
+                            "fromVersion": from_version,
+                            "toVersion": to_version,
+                            "ledgerPath": str(ledger_path),
+                            "revision": data.get("revision", 0),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            force = bool(getattr(args, "force", False))
+            if from_version > 3 and not force:
+                raise PolicyViolationError(
+                    f"Refusing to downgrade unknown future schemaVersion {from_version} -> {to_version} without --force"
+                )
+            override_violations: list[str] = []
+            override_creds: tuple[str, str] | None = None
+            if to_version >= 3:
+                override_violations = _collect_migration_v3_violations(data)
+                if override_violations:
+                    override_creds = _require_audited_override(override_violations, args)
+            downgraded_mode = False
+            if from_version >= 3 and to_version == 2:
+                if data.get("mode") == "extreme":
+                    if not force:
+                        raise PolicyViolationError(
+                            "Cannot roll back schemaVersion 3 -> 2 while mode is 'extreme' (pass --force to downgrade mode to 'standard')"
+                        )
+                    data["mode"] = "standard"
+                    downgraded_mode = True
+            data["schemaVersion"] = to_version
+            _normalize_ledger(data)
+            override_audit = None
+            if to_version >= 3:
+                actor = (getattr(args, "actor", None) or "").strip() or (override_creds[0] if override_creds else "system")
+                reason = (getattr(args, "reason", None) or "").strip() or f"migrate schemaVersion {from_version} -> {to_version}"
+                _append_audit_entry(data, action="migrate", actor=actor, reason=reason)
+                if override_violations and override_creds is not None:
+                    override_audit = _append_audit_entry(
+                        data,
+                        action="override",
+                        actor=override_creds[0],
+                        reason=override_creds[1],
+                        scope="override",
+                        violations=override_violations,
+                    )
+            elif from_version >= 3 and isinstance(data.get("auditLog"), list):
+                actor = (getattr(args, "actor", None) or "").strip() or "system"
+                reason = (getattr(args, "reason", None) or "").strip() or f"rollback schemaVersion {from_version} -> {to_version}"
+                _append_audit_entry(data, action="migrate", actor=actor, reason=reason)
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+            mig_out: dict[str, Any] = {
+                "ok": True,
+                "migrated": True,
+                "fromVersion": from_version,
+                "toVersion": to_version,
+                "downgradedMode": downgraded_mode,
+                "ledgerPath": str(ledger_path),
+                "revision": data.get("revision", 0),
+            }
+            if override_audit is not None:
+                mig_out["overrideAudit"] = override_audit
+            print(json.dumps(mig_out, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.ledger_action == "approve":
+            if int(data.get("schemaVersion", 2)) < 3:
+                raise PolicyViolationError(
+                    "ledger approve requires schemaVersion >= 3 (run 'ledger migrate --to-version 3' first)"
+                )
+            decision = args.decision
+            if decision not in ALLOWED_APPROVAL_DECISIONS:
+                raise ValueError(f"Invalid approval decision: {decision}")
+            scope = args.scope or "full-stop"
+            if scope not in ALLOWED_APPROVAL_SCOPES:
+                raise ValueError(f"Invalid approval scope: {scope}")
+            actor = _require_non_empty(args.actor, "--actor")
+            reason = _require_non_empty(args.reason, "--reason")
+            wave_id = (args.wave_id or "").strip() or None
+            if scope == "wave":
+                if not wave_id:
+                    raise ValueError("--wave-id is required when --scope is 'wave'")
+                _find_wave(data, wave_id)
+            elif wave_id:
+                _find_wave(data, wave_id)
+            current_rev = int(data.get("revision", 0))
+            expected_rev = getattr(args, "expected_revision", None)
+            if expected_rev is not None and current_rev != expected_rev:
+                raise RuntimeError(f"Revision conflict: expected {expected_rev}, current is {current_rev}")
+            entry_id = uuid.uuid4().hex
+            now_iso = utc_now()
+            approval = {
+                "id": entry_id,
+                "at": now_iso,
+                "decision": decision,
+                "actor": actor,
+                "reason": reason,
+                "scope": scope,
+                "waveId": wave_id,
+                "targetRevision": current_rev,
+                "appliedRevision": current_rev + 1,
+            }
+            data.setdefault("approvals", []).append(approval)
+            data["uiApproval"] = dict(approval)
+            _append_audit_entry(
+                data,
+                action="approve",
+                actor=actor,
+                reason=reason,
+                wave_id=wave_id,
+                scope=scope,
+                decision=decision,
+                target_revision=current_rev,
+                applied_revision=current_rev + 1,
+                entry_id=entry_id,
+                at=now_iso,
+            )
+            _set_health(data)
+            _save_ledger_unlocked(ledger_path, data)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "ledgerPath": str(ledger_path),
+                        "revision": data["revision"],
+                        "approval": approval,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
 
         if args.ledger_action == "upsert-wave":
             allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
             if args.status is not None and args.status not in allowed:
                 raise ValueError(f"Invalid wave status: {args.status}")
+            sv = _parse_bool(args.snapshot_verified)
+            pushed = _parse_bool(getattr(args, "pushed", None))
             waves: list[dict[str, Any]] = data.setdefault("waves", [])
-            wave = next((w for w in waves if w.get("id") == args.wave_id), None)
+            existing_wave = next((w for w in waves if w.get("id") == args.wave_id), None)
+
+            # Schema v3 mechanical hard checks (enforced BEFORE mutating the wave; audited override required).
+            override_violations: list[str] = []
+            override_creds: tuple[str, str] | None = None
+            if int(data.get("schemaVersion", 2)) >= 3:
+                cur_findings = (existing_wave.get("findings") if isinstance(existing_wave, dict) else None) or {}
+                next_status = args.status if args.status is not None else str((existing_wave or {}).get("status", "pending"))
+                next_verified = sv if sv is not None else _is_verified_bool((existing_wave or {}).get("snapshotVerified"))
+                next_p0 = args.p0 if args.p0 is not None else int(cur_findings.get("p0", 0))
+                next_p1 = args.p1 if args.p1 is not None else int(cur_findings.get("p1", 0))
+                touches_completion_gate = (
+                    args.status in {"committed", "done"}
+                    or (
+                        next_status in {"committed", "done"}
+                        and any(v is not None for v in (sv, args.p0, args.p1))
+                    )
+                )
+                override_violations = _collect_wave_policy_violations(
+                    args.wave_id,
+                    status=next_status,
+                    snapshot_verified=next_verified,
+                    p0=next_p0,
+                    p1=next_p1,
+                    repair_count=args.repair_count if args.repair_count is not None else 0,
+                    delta_review_count=args.delta_review_count if args.delta_review_count is not None else 0,
+                    check_completion_gate=touches_completion_gate,
+                )
+                if override_violations:
+                    override_creds = _require_audited_override(override_violations, args)
+
+            wave = existing_wave
             if wave is None:
                 wave = {
                     "id": args.wave_id, "title": args.title or args.wave_id, "status": "pending",
@@ -1046,7 +1539,6 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             for key, val in simple_fields.items():
                 if val is not None:
                     wave[key] = val
-            pushed = _parse_bool(getattr(args, "pushed", None))
             if pushed is not None:
                 wave["pushed"] = pushed
             deps = _parse_csv(args.depends_on)
@@ -1055,7 +1547,6 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             reqs = _parse_csv(args.requirements)
             if reqs is not None:
                 wave["requirements"] = reqs
-            sv = _parse_bool(args.snapshot_verified)
             if sv is not None:
                 wave["snapshotVerified"] = sv
             findings = wave.setdefault("findings", {"p0": 0, "p1": 0, "p2": 0, "p3Dropped": 0})
@@ -1063,9 +1554,23 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 if val is not None:
                     findings[key] = val
             wave["updatedAt"] = utc_now()
+            audit_entry = None
+            if override_violations and override_creds is not None:
+                audit_entry = _append_audit_entry(
+                    data,
+                    action="override",
+                    actor=override_creds[0],
+                    reason=override_creds[1],
+                    wave_id=args.wave_id,
+                    scope="override",
+                    violations=override_violations,
+                )
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "wave": wave}, ensure_ascii=False, indent=2))
+            out_payload: dict[str, Any] = {"ok": True, "wave": wave}
+            if audit_entry is not None:
+                out_payload["overrideAudit"] = audit_entry
+            print(json.dumps(out_payload, ensure_ascii=False, indent=2))
             return 0
 
         if args.ledger_action == "add-reviewer":
@@ -1902,6 +2407,267 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert res3["cached"] is False and yarn_counter.read_text(encoding="utf-8") == "2"
         results.append({"test": "extended_lockfile_cache_invalidation", "passed": True})
 
+        # 20. Schema v1/v2/v3/v4 version preservation & unknown-field passthrough.
+        for ver in (1, 2, 3, 4):
+            fx = root / f"fixture-v{ver}.json"
+            fx_payload: dict[str, Any] = {
+                "schemaVersion": ver,
+                "ownerWorkspaceId": "wks_fx",
+                "revision": 1,
+                "goal": f"v{ver}",
+                "mode": "extreme" if ver >= 3 else "standard",
+                "stage": "Stage 0",
+                "status": "scouting",
+                "orchestrator": {"contextUsedTokens": 0, "contextLimitTokens": 300000, "handoffCount": 0, "x_customOrch": "keep"},
+                "waves": [{"id": "W1", "title": "Wave 1", "status": "executing", "x_waveExt": {"tag": ver}}],
+                "x_topLevelFuture": {"keep": True, "ver": ver},
+            }
+            fx.write_text(json.dumps(fx_payload, ensure_ascii=False), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert cmd_ledger(
+                    argparse.Namespace(
+                        repo=None,
+                        file=str(fx),
+                        ledger_action="set-state",
+                        stage="Stage 1",
+                        status=None,
+                        mode=None,
+                        orchestrator_id=None,
+                        context_used=None,
+                        context_limit=None,
+                        handoff_inc=False,
+                        workspace_id=None,
+                    )
+                ) == 0
+            reloaded = json.loads(fx.read_text(encoding="utf-8"))
+            assert reloaded["schemaVersion"] == ver, f"v{ver} mutated to {reloaded['schemaVersion']}"
+            assert reloaded["x_topLevelFuture"] == {"keep": True, "ver": ver}
+            assert reloaded["orchestrator"]["x_customOrch"] == "keep"
+            assert reloaded["waves"][0]["x_waveExt"] == {"tag": ver}
+            meta_fx_buf = io.StringIO()
+            with contextlib.redirect_stdout(meta_fx_buf):
+                assert cmd_ledger(argparse.Namespace(repo=str(repo), file=str(fx), ledger_action="emit-paseo-metadata")) == 0
+            meta_fx = json.loads(meta_fx_buf.getvalue())["waveCockpit"]
+            assert meta_fx["schemaVersion"] == ver
+            assert meta_fx["x_topLevelFuture"] == {"keep": True, "ver": ver}
+            assert "runHistory" not in meta_fx
+        results.append({"test": "schema_version_preservation_and_unknown_passthrough", "passed": True})
+
+        # 21. Explicit migration v1 -> v2 -> v3 -> v2 rollback (with extreme guard & lossless round-trip).
+        mig_ledger = root / "migrate-ledger.json"
+        mig_ledger.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "goal": "migrate-me",
+                    "mode": "standard",
+                    "stage": "Stage 0",
+                    "status": "scouting",
+                    "waves": [],
+                    "x_preserved": "alpha",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=2, force=False, actor=None, reason=None)) == 0
+        assert load_ledger(mig_ledger)["schemaVersion"] == 2
+        rev_v2 = load_ledger(mig_ledger)["revision"]
+        # Idempotent migrate to same version does not bump revision.
+        mig_idem_buf = io.StringIO()
+        with contextlib.redirect_stdout(mig_idem_buf):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=2, force=False, actor=None, reason=None)) == 0
+        assert json.loads(mig_idem_buf.getvalue())["migrated"] is False
+        assert load_ledger(mig_ledger)["revision"] == rev_v2
+        # Upgrade v2 -> v3, switch to extreme, verify v3 -> v2 rollback blocked without --force.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=3, force=False, actor="tester", reason="enable v3")) == 0
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="set-state", stage=None, status=None, mode="extreme", orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round="R2", extreme_max_rounds=3, extreme_baseline="p95=120ms", extreme_ui_track="true")) == 0
+        v3_data = load_ledger(mig_ledger)
+        assert v3_data["schemaVersion"] == 3 and v3_data["mode"] == "extreme"
+        assert v3_data["extreme"]["round"] == "R2" and v3_data["extreme"]["uiTrack"] is True
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=2, force=False, actor=None, reason=None))
+            raise AssertionError("v3 extreme -> v2 rollback must require --force")
+        except PolicyViolationError:
+            pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=2, force=True, actor=None, reason=None)) == 0
+        rolled_back = json.loads(mig_ledger.read_text(encoding="utf-8"))
+        assert rolled_back["schemaVersion"] == 2 and rolled_back["mode"] == "standard"
+        assert rolled_back["x_preserved"] == "alpha" and rolled_back["extreme"]["round"] == "R2"
+        # Re-upgrade v2 -> v3 preserves prior auditLog and extreme metadata losslessly.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=3, force=False, actor="tester", reason="re-upgrade")) == 0
+        reupgraded = load_ledger(mig_ledger)
+        assert reupgraded["schemaVersion"] == 3 and len(reupgraded["auditLog"]) >= 2 and reupgraded["extreme"]["baselineNote"] == "p95=120ms"
+        # Downgrade 3->2, tamper with unverified committed wave in v2, confirm re-upgrade 2->3 is blocked without audited override.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=2, force=True, actor="tester", reason="tmp rollback")) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=None, file=str(mig_ledger), ledger_action="upsert-wave", wave_id="W-BYPASS", title="Bypass attempt",
+                status="committed", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+                snapshot_verified="false", repair_count=3, delta_review_count=0, p0=1, p1=0, p2=0, p3_dropped=0,
+                commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None,
+                override_actor=None, override_reason=None,
+            )) == 0
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=3, force=False, actor="tester", reason="sneak back", override_actor=None, override_reason=None))
+            raise AssertionError("migrate 2->3 must reject unverified/over-budget waves without audited override")
+        except PolicyViolationError:
+            pass
+        mig_ovr_buf = io.StringIO()
+        with contextlib.redirect_stdout(mig_ovr_buf):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(mig_ledger), ledger_action="migrate", to_version=3, force=False, actor="tester", reason="recover with audit", override_actor="huajin", override_reason="audited v2->v3 import")) == 0
+        mig_ovr_out = json.loads(mig_ovr_buf.getvalue())
+        assert mig_ovr_out["overrideAudit"]["action"] == "override" and len(mig_ovr_out["overrideAudit"]["violations"]) >= 3
+        # String "false" for snapshotVerified must NEVER be coerced to True during migrate or set-state.
+        str_bool_ledger = root / "str-bool-ledger.json"
+        str_bool_ledger.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "goal": "str-bool",
+                    "mode": "standard",
+                    "stage": "Stage 3",
+                    "status": "reviewing",
+                    "waves": [{"id": "W1", "title": "StrBool", "status": "committed", "snapshotVerified": "false", "findings": {"p0": 0, "p1": 0}}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(str_bool_ledger), ledger_action="migrate", to_version=3, force=False, actor="tester", reason="str-bool", override_actor=None, override_reason=None))
+            raise AssertionError('string "false" snapshotVerified must fail v2->v3 migration')
+        except PolicyViolationError:
+            pass
+        str_bool_v3 = root / "str-bool-v3.json"
+        str_bool_v3.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 3,
+                    "goal": "str-bool-v3",
+                    "mode": "standard",
+                    "stage": "Stage 3",
+                    "status": "reviewing",
+                    "waves": [{"id": "W1", "title": "StrBool", "status": "committed", "snapshotVerified": "false", "findings": {"p0": 0, "p1": 0}}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(str_bool_v3), ledger_action="set-state", stage="Stage 5", status="full-stop", mode=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, override_actor=None, override_reason=None))
+            raise AssertionError('string "false" snapshotVerified must fail set-state full-stop')
+        except PolicyViolationError:
+            pass
+        results.append({"test": "schema_migrate_upgrade_and_rollback", "passed": True})
+
+        # 22. Native extreme mode init & emit-paseo-metadata schemaVersion preservation.
+        ext_ledger = root / "extreme-ledger.json"
+        try:
+            cmd_ledger(argparse.Namespace(repo=str(repo), file=str(ext_ledger), ledger_action="init", project="Ext", goal="extreme-v2-fail", mode="extreme", schema_version=2, branch=None, baseline_sha=None, stage="Extreme · R1", orchestrator_id=None, context_limit=300000, workspace_id="wks_ext", force=False))
+            raise AssertionError("extreme mode must reject schemaVersion=2")
+        except ValueError:
+            pass
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=str(repo), file=str(ext_ledger), ledger_action="init", project="Ext", goal="extreme-v3", mode="extreme", schema_version=3, branch=None, baseline_sha=None, stage="Extreme · R1", orchestrator_id="orch_ext", context_limit=300000, workspace_id="wks_ext", force=False, extreme_round="R1", extreme_max_rounds=3, extreme_baseline="mem=400MB", extreme_ui_track="false")) == 0
+        ext_meta_buf = io.StringIO()
+        with contextlib.redirect_stdout(ext_meta_buf):
+            assert cmd_ledger(argparse.Namespace(repo=str(repo), file=str(ext_ledger), ledger_action="emit-paseo-metadata")) == 0
+        ext_meta = json.loads(ext_meta_buf.getvalue())["waveCockpit"]
+        assert ext_meta["schemaVersion"] == 3 and ext_meta["mode"] == "extreme" and ext_meta["extreme"]["baselineNote"] == "mem=400MB"
+        results.append({"test": "native_extreme_mode_and_metadata_projection", "passed": True})
+
+        # 23. Schema v3 mechanical hard checks & audited override enforcement.
+        base_wave_ns = dict(
+            repo=None, file=str(ext_ledger), ledger_action="upsert-wave", wave_id="W1", title="Extreme Core",
+            status="executing", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+            exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+            snapshot_verified="false", repair_count=0, delta_review_count=0, p0=0, p1=1, p2=0, p3_dropped=0,
+            commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None,
+            override_actor=None, override_reason=None,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**base_wave_ns)) == 0
+        # Exceeding repair budget without override fails with PolicyViolationError.
+        try:
+            cmd_ledger(argparse.Namespace(**{**base_wave_ns, "repair_count": 3}))
+            raise AssertionError("repairCount > 2 must require audited override")
+        except PolicyViolationError:
+            pass
+        # Marking committed with unverified snapshot & p1=1 without full actor+reason fails.
+        try:
+            cmd_ledger(argparse.Namespace(**{**base_wave_ns, "status": "committed", "override_actor": "huajin", "override_reason": "  "}))
+            raise AssertionError("blank override_reason must be rejected")
+        except PolicyViolationError:
+            pass
+        # Providing BOTH override_actor and override_reason succeeds and writes auditLog.
+        ovr_buf = io.StringIO()
+        with contextlib.redirect_stdout(ovr_buf):
+            assert cmd_ledger(argparse.Namespace(**{**base_wave_ns, "status": "committed", "repair_count": 3, "override_actor": "huajin", "override_reason": "emergency hotfix sign-off"})) == 0
+        ovr_out = json.loads(ovr_buf.getvalue())
+        assert ovr_out["overrideAudit"]["actor"] == "huajin" and ovr_out["overrideAudit"]["reason"] == "emergency hotfix sign-off"
+        assert len(ovr_out["overrideAudit"]["violations"]) >= 2
+        assert load_ledger(ext_ledger)["auditLog"][-1]["action"] == "override"
+        # Clean completion gate passes without override when verified and P0/P1 == 0.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**{**base_wave_ns, "wave_id": "W2", "status": "committed", "snapshot_verified": "true", "p0": 0, "p1": 0, "repair_count": 1})) == 0
+        # set-state --status committed|done|full-stop must also enforce wave completion gates on v3.
+        try:
+            cmd_ledger(argparse.Namespace(
+                repo=None, file=str(ext_ledger), ledger_action="set-state", stage="Stage 5", status="full-stop", mode=None,
+                orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None,
+                override_actor=None, override_reason=None,
+            ))
+            raise AssertionError("set-state --status full-stop must reject unverified/P1 waves without audited override")
+        except PolicyViolationError:
+            pass
+        st_ovr_buf = io.StringIO()
+        with contextlib.redirect_stdout(st_ovr_buf):
+            assert cmd_ledger(argparse.Namespace(
+                repo=None, file=str(ext_ledger), ledger_action="set-state", stage="Stage 5", status="full-stop", mode=None,
+                orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None,
+                override_actor="huajin", override_reason="audited full-stop override",
+            )) == 0
+        assert json.loads(st_ovr_buf.getvalue())["overrideAudit"]["action"] == "override"
+        results.append({"test": "v3_mechanical_budget_and_gate_override_audit", "passed": True})
+
+        # 24. Audited ledger approve with optimistic revision lock & v2 rejection.
+        v2_only = root / "v2-only.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(v2_only), ledger_action="init", project="V2", goal="v2", mode="standard", schema_version=2, branch=None, baseline_sha=None, stage="Stage 0", orchestrator_id=None, context_limit=300000, workspace_id="wks_v2", force=False)) == 0
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(v2_only), ledger_action="approve", decision="approved", actor="huajin", reason="ok", scope="full-stop", wave_id=None, expected_revision=None))
+            raise AssertionError("approve on v2 must be rejected")
+        except PolicyViolationError:
+            pass
+        cur_ext_rev = load_ledger(ext_ledger)["revision"]
+        try:
+            cmd_ledger(argparse.Namespace(repo=None, file=str(ext_ledger), ledger_action="approve", decision="approved", actor="huajin", reason="stale", scope="full-stop", wave_id=None, expected_revision=cur_ext_rev + 99))
+            raise AssertionError("mismatched expected_revision must fail")
+        except RuntimeError:
+            pass
+        app_buf = io.StringIO()
+        with contextlib.redirect_stdout(app_buf):
+            assert cmd_ledger(argparse.Namespace(repo=None, file=str(ext_ledger), ledger_action="approve", decision="approved", actor="huajin", reason="verified on real Paseo", scope="full-stop", wave_id=None, expected_revision=cur_ext_rev)) == 0
+        app_out = json.loads(app_buf.getvalue())
+        assert app_out["approval"]["appliedRevision"] == app_out["revision"]
+        ext_final = load_ledger(ext_ledger)
+        assert ext_final["uiApproval"]["decision"] == "approved" and ext_final["uiApproval"]["actor"] == "huajin"
+        assert len(ext_final["approvals"]) == 1 and ext_final["auditLog"][-1]["action"] == "approve"
+        assert ext_final["auditLog"][-1]["targetRevision"] == app_out["approval"]["targetRevision"]
+        assert ext_final["auditLog"][-1]["appliedRevision"] == app_out["approval"]["appliedRevision"]
+        # Verify CLI exit code 4 on policy violation.
+        pv_proc = subprocess.run(
+            [sys.executable, script_path, "ledger", "approve", "--file", str(v2_only), "--decision", "approved", "--actor", "huajin", "--reason", "try"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pv_proc.returncode == POLICY_VIOLATION_EXIT, (pv_proc.returncode, pv_proc.stderr)
+        results.append({"test": "v3_audited_approval_and_optimistic_revision_lock", "passed": True})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1944,13 +2710,18 @@ def build_parser() -> argparse.ArgumentParser:
     li = lsub.add_parser("init")
     li.add_argument("--goal", required=True)
     li.add_argument("--project", default=None)
-    li.add_argument("--mode", choices=["fast", "standard", "long-run"], default="standard")
+    li.add_argument("--mode", choices=list(ALLOWED_MODES), default="standard")
+    li.add_argument("--schema-version", type=int, choices=[2, 3], default=DEFAULT_INIT_SCHEMA_VERSION)
     li.add_argument("--branch", default=None)
     li.add_argument("--baseline-sha", default=None)
     li.add_argument("--stage", default="Stage 0")
     li.add_argument("--orchestrator-id", default=None)
     li.add_argument("--context-limit", type=int, default=300000)
     li.add_argument("--workspace-id", default=None)
+    li.add_argument("--extreme-round", default=None)
+    li.add_argument("--extreme-max-rounds", type=int, default=None)
+    li.add_argument("--extreme-baseline", default=None)
+    li.add_argument("--extreme-ui-track", default=None)
     li.add_argument("--force", action="store_true")
 
     ls = lsub.add_parser("status")
@@ -1962,11 +2733,34 @@ def build_parser() -> argparse.ArgumentParser:
     lst = lsub.add_parser("set-state")
     lst.add_argument("--stage", default=None)
     lst.add_argument("--status", default=None)
+    lst.add_argument("--mode", choices=list(ALLOWED_MODES), default=None)
     lst.add_argument("--orchestrator-id", default=None)
     lst.add_argument("--context-used", type=int, default=None)
     lst.add_argument("--context-limit", type=int, default=None)
     lst.add_argument("--handoff-inc", action="store_true")
     lst.add_argument("--workspace-id", default=None)
+    lst.add_argument("--extreme-round", default=None)
+    lst.add_argument("--extreme-max-rounds", type=int, default=None)
+    lst.add_argument("--extreme-baseline", default=None)
+    lst.add_argument("--extreme-ui-track", default=None)
+    lst.add_argument("--override-actor", default=None)
+    lst.add_argument("--override-reason", default=None)
+
+    lm = lsub.add_parser("migrate")
+    lm.add_argument("--to-version", type=int, choices=[2, 3], required=True)
+    lm.add_argument("--force", action="store_true")
+    lm.add_argument("--actor", default=None)
+    lm.add_argument("--reason", default=None)
+    lm.add_argument("--override-actor", default=None)
+    lm.add_argument("--override-reason", default=None)
+
+    la = lsub.add_parser("approve")
+    la.add_argument("--decision", choices=list(ALLOWED_APPROVAL_DECISIONS), required=True)
+    la.add_argument("--actor", required=True)
+    la.add_argument("--reason", required=True)
+    la.add_argument("--scope", choices=list(ALLOWED_APPROVAL_SCOPES), default="full-stop")
+    la.add_argument("--wave-id", default=None)
+    la.add_argument("--expected-revision", type=int, default=None)
 
     lu = lsub.add_parser("upsert-wave")
     lu.add_argument("--wave-id", required=True)
@@ -1994,6 +2788,8 @@ def build_parser() -> argparse.ArgumentParser:
     lu.add_argument("--next-action", default=None)
     lu.add_argument("--pushed", default=None)
     lu.add_argument("--deadline-at", default=None)
+    lu.add_argument("--override-actor", default=None)
+    lu.add_argument("--override-reason", default=None)
 
     lr = lsub.add_parser("add-reviewer")
     lr.add_argument("--wave-id", required=True)
@@ -2010,7 +2806,7 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--timeout-sec", type=int, default=600)
     lc.add_argument("--note", default=None)
 
-    for lsub_parser in (li, ls, le, lst, lu, lr, lc):
+    for lsub_parser in (li, ls, le, lst, lm, la, lu, lr, lc):
         lsub_parser.add_argument("--repo", default=argparse.SUPPRESS)
         lsub_parser.add_argument("--file", default=argparse.SUPPRESS)
 
@@ -2058,6 +2854,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return int(args.func(args))
+    except PolicyViolationError as exc:
+        print(json.dumps({"ok": False, "code": "policy_violation", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return POLICY_VIOLATION_EXIT
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
