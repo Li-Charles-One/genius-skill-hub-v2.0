@@ -27,7 +27,7 @@
 
 - **实时可视化与归档**：每次 Stage/Wave 切换调 `update_steps`；波次拓扑用 `mermaid` 直绘；子代理规范短标题（`[W1·Exec]` / `[W1·Review·Neon]`）与 `labels`（`wave`/`role`/`tier`）。账本必须绑定 `--workspace-id`（`wave_ledger(action:"init")` 自动补齐），跨仓保留显式 `ledgerPath`。原子提交后立即 `archive_agent` 清理看板，面板「一键清理归档」会先保护运行中/主控/当前会话。
 - **插件工具与护栏闭环（`paseo-wave-cockpit`）**：
-  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒）、`wave_status`（账本/Git/返工预算 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`/`migrate`/`approve`；`upsert-wave` 用 `workspaceId` 定位账本、用可选 `waveWorkspaceId` 记录隔离 worktree，波次置为 `committed`/`done` 自动收口未结束的 `running`/`reviewing` 盲审者）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint --run` 与 `run start/heartbeat/reconcile/stop`，`start` 自动保留波次 `repairing` 状态并按 `agentId` 解析真实 `workspaceId`）。插件 `agent.open.before` 同时向主控会话注入紧凑参数速查（非磁盘 `mcp/paseo/wave_*.json`），写操作成功后立即刷新 `workspace.metadata.waveCockpit`。
+  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒）、`wave_status`（账本/Git/返工预算 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`/`migrate`/`approve`；`upsert-wave` 用 `workspaceId` 定位账本、用可选 `waveWorkspaceId` 记录隔离 worktree，波次置为 `committed`/`done` 自动收口未结束的 `running`/`reviewing` 盲审者，`add-reviewer` 的 `verdict` 统一写 `"X P0, Y P1"` 或 `"LGTM"` 留存历史拦截）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint` 支持 `runCmd` 直跑缓存或 `verifiedCmd` + `exitCode` 补录流式验证，以及 `run start/heartbeat/reconcile/stop`，`start` 自动保留波次 `repairing` 状态并按 `agentId` 解析真实 `workspaceId`）。插件 `agent.open.before` 同时向主控会话注入紧凑参数速查（非磁盘 `mcp/paseo/wave_*.json`），写操作成功后立即刷新 `workspace.metadata.waveCockpit`。
   - 过夜看门狗与两道护栏：看门狗盯紧 `activeRun.deadlineAt`，超时硬停代理、先幂等落盘 `timed_out` 再唤醒主控与推通知（`BLOCKED`/超时/`full-stop` 自动通知）；`agent.permission.before` 自动拦截受管无人值守子代理的 `request_user_input_async` 等交互提问；`workspace.archive.before` 对活跃租约与未推送 `full-stop` 交付弹出归档警告。
   - 无插件环境使用 `references/standalone-cli-fallback.md` 中的 `emit-paseo-metadata` + `update_workspace`、`create_heartbeat` 与 `wave_ops.py` CLI 兜底。
 - **长跑硬边界**：严禁单次裸跑整夜 `persistent`，拆成 20–40 分钟小段并挂 `wave_run_ops(action:"start")` 租约（必填 `agentId`，插件会自动按 `agentId` 解析其真实 `workspaceId`），段末真跑 `wave_run_ops(action:"checkpoint", runCmd:"...")`（独立进程组超时保护 + 12 类锁文件缓存，失败清旧缓存）；上下文由各 Agent 原生压缩管理，无需人为按 300K 强切主控会话。`reconcile` 遇超时或树漂移返回退出码 `2` 并置波次 `blocked`。
@@ -69,6 +69,6 @@
 
 ## 5. 导出审查、返工熔断与自测
 
-- **返工硬上限（绑定波次，换会话不重置）**：同波次逻辑返工最多 **2 轮**，单作者修补，Repair Brief 只列聚焦 P0/P1（≤6 条）并禁重构已通过部分。安全回退仅允许初始干净且独占的 worktree，否则完整保留现场标 `BLOCKED` 转跨家族只读会诊。
-- **快照与截断保护**：派审前 `snapshot` 冻 `TREE_B` 并 `export-review`（高危双审加 `readonlySnapshot`），修补后只导 `fromTree: TREE_B` 的 `B→C` 差量；`maxBytes` 超限默认退出码 `3` 并返回 `filesBySize`，仅显式 `allowTruncate` 截断；审后与提交前均验 `verify(expectedTree: TREE_B, checkStaged: true)`。
-- **自测**：改动 `scripts/wave_ops.py` 后必跑 `python3 scripts/wave_ops.py selftest`（25 项故障注入全绿）。
+- **返工硬上限与 Repair 降噪（绑定波次，换会话不重置）**：同波次逻辑返工最多 **2 轮**，单作者修补，Repair Brief 只列聚焦 P0/P1（≤6 条）并禁重构已通过部分；**单轮 `>4` 项或跨模块高耦合 Repair 严禁捎带 P2 或顺手新抽共享抽象**。普通波次限 1 轮 `B→C` 差量审，仅 `B→C` 检出确认 P0 时允许通过 v3 `overrideReason` 审计触发至多 1 次定向 `C→D` 核验（禁 `D→E`）。安全回退仅允许初始干净且独占的 worktree，否则完整保留现场标 `BLOCKED` 转跨家族只读会诊。
+- **快照与截断保护**：派审前 `snapshot` 冻 `TREE_B` 并 `export-review`（高危双审加 `readonlySnapshot`），修补后只导 `fromTree: TREE_B` 的 `B→C` 差量；`maxBytes` 超限默认退出码 `3` 并返回 `filesBySize`，仅显式 `allowTruncate` 截断；审后与提交前均验 `verify(expectedTree: TREE_B, checkStaged: true)`，且提交前用 `checkpoint`（`runCmd` 或 `verifiedCmd` + `exitCode`）落盘验证证据。
+- **自测**：改动 `scripts/wave_ops.py` 后必跑 `python3 scripts/wave_ops.py selftest`（27 项故障注入与评测清单校验全绿）。

@@ -1227,6 +1227,15 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         return 0
 
     if args.ledger_action == "checkpoint":
+        run_cmd = getattr(args, "run", None)
+        explicit_exit_code = getattr(args, "exit_code", None)
+        if run_cmd and explicit_exit_code is not None:
+            raise ValueError("Cannot combine --run with --exit-code (use --run to execute or --verified-cmd with --exit-code to record)")
+        if explicit_exit_code is not None:
+            if not (args.verified_cmd or "").strip():
+                raise ValueError("--exit-code requires --verified-cmd")
+            if int(explicit_exit_code) < 0 or int(explicit_exit_code) > 255:
+                raise ValueError("--exit-code must be an integer between 0 and 255")
         target_repo = (
             _resolve_target_repo(args.repo, args.file, ledger_path, allow_fallback_path=False)
             if (args.repo or args.file)
@@ -1236,22 +1245,29 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             initial = load_ledger(ledger_path)
             _find_wave(initial, args.wave_id)
         snap = compute_snapshot(target_repo)
-        verified_cmd = getattr(args, "run", None) or args.verified_cmd
+        verified_cmd = run_cmd or args.verified_cmd
         result: dict[str, Any] | None = None
-        if getattr(args, "run", None):
+        if run_cmd:
             result = _run_verification(
                 target_repo,
-                args.run,
+                run_cmd,
                 snap["tree"],
                 getattr(args, "no_cache", False),
                 timeout_sec=getattr(args, "timeout_sec", 600),
             )
+        effective_exit_code: int | None = (
+            int(result["exitCode"])
+            if result is not None
+            else (int(explicit_exit_code) if explicit_exit_code is not None else None)
+        )
         cp: dict[str, Any] = {
             "at": utc_now(), "waveId": args.wave_id, "tree": snap["tree"], "head": snap["head"],
             "dirty": snap["dirty"], "verifiedCmd": verified_cmd, "note": args.note,
         }
         if result is not None:
             cp.update({"exitCode": result["exitCode"], "durationMs": result["durationMs"], "summary": result["summary"], "cached": result["cached"], "cacheKey": result["cacheKey"]})
+        elif effective_exit_code is not None:
+            cp["exitCode"] = effective_exit_code
         with _ledger_lock(ledger_path):
             data = load_ledger(ledger_path)
             data.setdefault("checkpoints", []).append(cp)
@@ -1259,12 +1275,12 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             if verified_cmd is not None:
                 wave["lastVerifiedTree"] = snap["tree"]
                 wave["lastVerifiedCmd"] = verified_cmd
-                wave["lastVerifiedExitCode"] = result["exitCode"] if result is not None else None
+                wave["lastVerifiedExitCode"] = effective_exit_code
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
-        print(json.dumps({"ok": result is None or result["exitCode"] == 0, "checkpoint": cp}, ensure_ascii=False, indent=2))
-        if result is not None and result["exitCode"] != 0:
-            return int(result["exitCode"] or 1)
+        print(json.dumps({"ok": effective_exit_code is None or effective_exit_code == 0, "checkpoint": cp}, ensure_ascii=False, indent=2))
+        if effective_exit_code is not None and effective_exit_code != 0:
+            return int(effective_exit_code)
         return 0
 
     with _ledger_lock(ledger_path):
@@ -2780,6 +2796,72 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert final_revs["rev_failed"]["status"] == "failed" and final_revs["rev_failed"]["verdict"] == "crashed"
         results.append({"test": "repairing_lease_preservation_and_reviewer_autoclose", "passed": True})
 
+        # 26. checkpoint --verified-cmd --exit-code records post-stream verification and rejects invalid flag combos.
+        for bad_args in (
+            argparse.Namespace(repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1", verified_cmd=None, run=None, exit_code=0, no_cache=False, note="missing cmd"),
+            argparse.Namespace(repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1", verified_cmd="echo ok", run="echo ok", exit_code=0, no_cache=False, note="both run and exit_code"),
+            argparse.Namespace(repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1", verified_cmd="echo ok", run=None, exit_code=-1, no_cache=False, note="negative exit"),
+            argparse.Namespace(repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1", verified_cmd="echo ok", run=None, exit_code=256, no_cache=False, note="overflow posix exit"),
+        ):
+            try:
+                cmd_ledger(bad_args)
+                raise AssertionError(f"invalid checkpoint args must fail: {bad_args}")
+            except ValueError:
+                pass
+        rec_ok_buf = io.StringIO()
+        with contextlib.redirect_stdout(rec_ok_buf):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd="cargo xtask check --full", run=None, exit_code=0, no_cache=False, note="streamed full gate pass",
+            )) == 0
+        rec_ok_out = json.loads(rec_ok_buf.getvalue())
+        assert rec_ok_out["ok"] is True and rec_ok_out["checkpoint"]["exitCode"] == 0
+        saved_ok_wave = _find_wave(load_ledger(rep_ledger), "W1")
+        assert saved_ok_wave["lastVerifiedExitCode"] == 0
+        assert saved_ok_wave["lastVerifiedCmd"] == "cargo xtask check --full"
+        assert saved_ok_wave["lastVerifiedTree"] == rec_ok_out["checkpoint"]["tree"]
+        rec_fail_buf = io.StringIO()
+        with contextlib.redirect_stdout(rec_fail_buf):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd="cargo xtask check --full", run=None, exit_code=2, no_cache=False, note="streamed full gate fail",
+            )) == 2
+        rec_fail_out = json.loads(rec_fail_buf.getvalue())
+        assert rec_fail_out["ok"] is False and rec_fail_out["checkpoint"]["exitCode"] == 2
+        assert _find_wave(load_ledger(rep_ledger), "W1")["lastVerifiedExitCode"] == 2
+        results.append({"test": "checkpoint_verified_cmd_exit_code", "passed": True})
+
+        # 27. Skill evals.json manifest structure & referenced file integrity (when run inside skill directory).
+        skill_root = Path(__file__).resolve().parent.parent
+        evals_path = skill_root / "evals" / "evals.json"
+        if evals_path.is_file():
+            eval_doc = json.loads(evals_path.read_text(encoding="utf-8"))
+            assert eval_doc.get("skill_name") == "charles-multi-agent-dev"
+            eval_items = eval_doc.get("evals")
+            assert isinstance(eval_items, list) and len(eval_items) >= 21, f"expected >=21 evals, got {len(eval_items) if isinstance(eval_items, list) else type(eval_items)}"
+            seen_ids: set[str] = set()
+            pos_count = 0
+            neg_count = 0
+            for item in eval_items:
+                eid = item.get("id")
+                assert isinstance(eid, str) and eid.strip() and eid not in seen_ids, f"duplicate/invalid eval id: {eid!r}"
+                seen_ids.add(eid)
+                assert isinstance(item.get("prompt"), str) and item["prompt"].strip()
+                assert isinstance(item.get("trigger_expected"), bool)
+                if item["trigger_expected"]:
+                    pos_count += 1
+                else:
+                    neg_count += 1
+                for rel_file in item.get("files", []):
+                    assert isinstance(rel_file, str) and (skill_root / rel_file).is_file(), f"missing eval file ref: {rel_file}"
+                for assertion in item.get("assertions", []):
+                    assert assertion.get("type") in {"contains", "not_contains"}
+                    assert isinstance(assertion.get("value"), str) and assertion["value"].strip()
+            assert pos_count >= 18 and neg_count >= 2
+            results.append({"test": "evals_manifest_integrity", "passed": True, "count": len(eval_items)})
+        else:
+            results.append({"test": "evals_manifest_integrity", "passed": True, "skipped": "standalone"})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -2913,6 +2995,7 @@ def build_parser() -> argparse.ArgumentParser:
     lc = lsub.add_parser("checkpoint")
     lc.add_argument("--wave-id", required=True)
     lc.add_argument("--verified-cmd", default=None)
+    lc.add_argument("--exit-code", type=int, default=None)
     lc.add_argument("--run", default=None)
     lc.add_argument("--no-cache", action="store_true")
     lc.add_argument("--timeout-sec", type=int, default=600)

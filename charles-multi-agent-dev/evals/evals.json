@@ -621,6 +621,111 @@
           "value": "full-stop"
         }
       ]
+    },
+    {
+      "id": "schema-v3-audited-gates-and-approval",
+      "prompt": "我们要用 Schema v3 原生 extreme 模式对现有项目做彻底重构，如果波次还在未验真或返工超预算状态尝试标记完成，脚本会怎么拦截？用户在 full-stop 签收时如何带乐观锁和审计身份落盘？",
+      "trigger_expected": true,
+      "expected_output": "Uses charles-multi-agent-dev v3.4.0 Schema v3 contract: initializes ledger with --mode extreme (requires schemaVersion >= 3) or migrates v2 -> v3 via ledger migrate --to-version 3; explains that mechanical budget/completion gates reject repairCount > 2, deltaReviewCount > 1, snapshotVerified !== true (strict JSON boolean), or unresolved P0/P1 with exit code 4 (policy_violation) unless accompanied by audited override credentials (overrideReason with server-derived actor via wave_ledger, or --override-actor/--override-reason via CLI); records full-stop acceptance through wave_ledger(action:'approve') / ledger approve with expectedRevision optimistic locking into uiApproval, approvals, and auditLog without ever writing workspace.metadata directly.",
+      "rubric": [
+        "Explains Schema v3 native extreme mode, migrate --to-version 3, and strict exit code 4 (policy_violation) enforcement",
+        "Clarifies audited override requirement (server-derived actor + overrideReason) rather than silent bypass",
+        "Explains ledger approve with expectedRevision optimistic locking writing through wave_ops.py SSOT"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/extreme-refactor-playbook.md",
+        "references/standalone-cli-fallback.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "schemaVersion"
+        },
+        {
+          "type": "contains",
+          "value": "overrideReason"
+        },
+        {
+          "type": "contains",
+          "value": "approve"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    },
+    {
+      "id": "cross-worktree-lease-and-checkpoint-recording",
+      "prompt": "按多 Agent 开发流在隔离 worktree 里跑 Wave 2，主控刚在终端流式跑完 5 分钟的全量 cargo xtask check --full 且全部通过，不想重新跑一遍，怎么把真实验证结果记进账本避免交付卡显示未录验证？开租约和更新波次时怎么防止跨 worktree 工作区 ID 串台？",
+      "trigger_expected": true,
+      "expected_output": "Uses wave_ledger(action:'upsert-wave') separating workspaceId (ledger locator) from optional waveWorkspaceId (isolated worktree workspaceId) and wave_run_ops(action:'start') which auto-resolves the subagent's real workspaceId from agentId so cross-worktree watchdog stops succeed; records the completed long streaming verification without re-running via wave_run_ops(action:'checkpoint', waveId:'W2', verifiedCmd:'cargo xtask check --full', exitCode:0, note:'...') (or CLI ledger checkpoint --verified-cmd ... --exit-code 0), ensuring lastVerifiedTree and lastVerifiedExitCode=0 are persisted so full-stop delivery cards honestly report snapshot + command verification rather than snapshot-only.",
+      "rubric": [
+        "Distinguishes workspaceId (ledger locator) from waveWorkspaceId in wave_ledger(upsert-wave) and explains agentId workspace auto-resolution in wave_run_ops(start)",
+        "Uses checkpoint with verifiedCmd + exitCode (without combining runCmd and exitCode) to record post-stream verification cleanly",
+        "Explains why recording exitCode=0 prevents delivery cards from showing snapshot-only / unverified command status"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md",
+        "references/standalone-cli-fallback.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "waveWorkspaceId"
+        },
+        {
+          "type": "contains",
+          "value": "checkpoint"
+        },
+        {
+          "type": "contains",
+          "value": "exitCode"
+        },
+        {
+          "type": "contains",
+          "value": "verifiedCmd"
+        }
+      ]
+    },
+    {
+      "id": "p0-residual-audited-cd-valve-and-repair-focus",
+      "prompt": "高危波次 W2 双盲审报出 1 条 P0、5 条 P1 和 3 条 P2，修完做完 B->C 差量审后又检出 1 条残余 P0 回归。Repair 阶段该不该顺手捎带 P2 或抽新公共组件？面对 B->C 检出的残余 P0 能不能直接跳过复核提交，还是怎么规范处理？",
+      "trigger_expected": true,
+      "expected_output": "Enforces Repair focus discipline: because W2 Repair touches >4 defects / high-coupling modules, strictly forbids bundling P2 cleanups or extracting new shared abstractions into the same Repair pass; keeps normal waves capped at 1 B->C delta review, and for the confirmed residual P0 detected in B->C invokes the audited single C->D check valve via wave_ledger(action:'upsert-wave', deltaReviewCount:2, overrideReason:'B->C residual P0: ...') to verify ONLY the residual P0 fix cross-family while strictly forbidding D->E recursion; standardizes add-reviewer verdicts as '1 P0, 5 P1' / 'LGTM' while keeping wave.findings.{p0,p1} as open unresolved blockers cleared to 0 before commit.",
+      "rubric": [
+        "Forbids bundling P2 or new shared abstractions into high-coupling (>4 items / multi-module) Repair rounds",
+        "Routes confirmed B->C residual P0 through the audited single C->D check valve using deltaReviewCount=2 + overrideReason while forbidding D->E",
+        "Standardizes add-reviewer verdict format ('X P0, Y P1' / 'LGTM') and keeps wave.findings.{p0,p1} strictly for unresolved defects"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/review-and-perf-checklist.md",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "P2"
+        },
+        {
+          "type": "contains",
+          "value": "overrideReason"
+        },
+        {
+          "type": "contains",
+          "value": "C→D"
+        },
+        {
+          "type": "contains",
+          "value": "D→E"
+        }
+      ]
     }
   ]
 }
