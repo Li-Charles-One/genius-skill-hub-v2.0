@@ -544,6 +544,83 @@
           "value": "full-stop"
         }
       ]
+    },
+    {
+      "id": "paseo-plugin-native-tools-and-guardrails",
+      "prompt": "在已安装 paseo-wave-cockpit 插件的 Paseo 环境里按多 Agent 开发流派发 Wave 1 给 Codex 执行，请说明怎么创建受管子代理、怎么防止子代理提问弹窗卡死，以及子代理结束后如何自动唤醒主控？",
+      "trigger_expected": true,
+      "expected_output": "Uses the Paseo + plugin native tool path: calls wave_spawn instead of raw create_agent so trusted parentAgentId, metadata.waveCockpit (managed/unattended/autoWakeParent), labels, and default modeId=full-access are set before turn 1; explains that agent.permission.before automatically denies unattended child question prompts (kind=question) and redirects the child to output structured BLOCKED without touching ordinary chats; explains that Option A auto-wakeup queues a completion/crash notice back to the orchestrator on turn.after/close.after without requiring manual subscribe_agent; uses wave_ledger, wave_review_ops, wave_run_ops, and wave_status for ledger/snapshot/checkpoint/lease management while keeping Brief six red lines, 2-round repair cap, snapshot verify, and full-stop intact.",
+      "rubric": [
+        "Routes to wave_spawn and the 5 native wave_* tools when paseo-wave-cockpit is active",
+        "Explains metadata.waveCockpit + agent.permission.before blocking unattended child questions into BLOCKED without affecting normal chats",
+        "Explains automatic parent queue wakeup on turn.after/close.after and workspace.archive.before cached-metadata warnings",
+        "Preserves Brief six red lines, full-access, snapshot/verify order, rework cap, and full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "wave_spawn"
+        },
+        {
+          "type": "contains",
+          "value": "metadata.waveCockpit"
+        },
+        {
+          "type": "contains",
+          "value": "full-access"
+        },
+        {
+          "type": "contains",
+          "value": "BLOCKED"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
+    },
+    {
+      "id": "standalone-no-plugin-cli-fallback",
+      "prompt": "我换了一台没有安装 paseo-wave-cockpit 插件的机器，按多 Agent 开发流做两波次重构，怎么初始化账本、派发 Codex 并做好快照验真和返工控制？",
+      "trigger_expected": true,
+      "expected_output": "Detects absence of native wave_* tools and loads references/standalone-cli-fallback.md; uses scripts/wave_ops.py ledger init with --workspace-id and emit-paseo-metadata + update_workspace fallback; dispatches clean Codex sessions via create_agent or paseo run with explicit modeId full-access and Brief forbidding asyncQuestions; enforces snapshot -> export-review -> verify (--check-staged) order, 2-round wave-bound rework cap, and stops at full-stop.",
+      "rubric": [
+        "Loads references/standalone-cli-fallback.md cleanly when native wave_* tools are unavailable",
+        "Enforces --workspace-id on ledger init, explicit full-access, Brief zero-popup rule, snapshot -> export-review -> verify order, and 2-round rework budget",
+        "Does not fail or skip discipline when paseo-wave-cockpit is absent"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/standalone-cli-fallback.md",
+        "references/wave-dispatch-playbook.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "standalone-cli-fallback.md"
+        },
+        {
+          "type": "contains",
+          "value": "--workspace-id"
+        },
+        {
+          "type": "contains",
+          "value": "full-access"
+        },
+        {
+          "type": "contains",
+          "value": "verify"
+        },
+        {
+          "type": "contains",
+          "value": "full-stop"
+        }
+      ]
     }
   ]
 }
