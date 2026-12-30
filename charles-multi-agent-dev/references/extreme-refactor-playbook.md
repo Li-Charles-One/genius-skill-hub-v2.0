@@ -28,7 +28,7 @@
 2. **落盘持久化基线包并入账**（默认写入 `<git-common-dir>/extreme-refactor-baseline/<run-tag>/`——即 `git rev-parse --git-common-dir`，与 `wave_ops.py` 账本同源、不污染仓内工作树、不放易被清理的 `/tmp`、跨 worktree 与过夜接力共享可见；或工作区同级持久化归档目录）：
    - **原始性能基线（`baseline-perf.json`）**：固定数据集、固定构建模式（Release/生产口径）与硬件环境，记录冷启动/加载耗时、稳态与峰值内存占用、核心业务路径真实壁钟 P50/P95/P99 与吞吐量，以及可一键复现的压测命令。
    - **原始界面基线（`baseline-ui/`，仅在显式启用赛道 2B 时强制采集）**：固定窗口/视口尺寸与测试数据，抓取全部核心页面与关键交互状态的原始截图（或带时间戳接触表）；未启用 UI 赛道时默认跳过（仅用户额外要求防视觉回归截图时可选开启）。
-   - **基线清单入账与保留策略（`baseline-manifest.json`）**：汇总 `baselineSha`、采集时间、测试环境、各基线产物绝对路径与 **SHA-256 校验和**及复现命令；随即在账本登记 `P0-BASE` 波次（先取 `snapshot` 得 `<BASELINE_TREE>`，执行 `ledger upsert-wave --wave-id P0-BASE --status done --snapshot-tree <BASELINE_TREE> --snapshot-verified true --metrics "<manifest路径> | sha256:<摘要>"` 与 `ledger checkpoint --wave-id P0-BASE --note "baseline-manifest: <绝对路径>"`），确保 300K 主控交接或过夜接力可零丢失复验。**保留与清理权限**：基线目录至少保留至 `full-stop`、归档及用户签收完成；施工与接力期间**严禁执行 Agent 删除或覆写基线目录**；签收后如需清理，须由主控或用户先复核 `baseline-manifest.json` 归档完整与校验和无误，并在交接记录/账本中显式记录删除动作。
+   - **基线清单入账与保留策略（`baseline-manifest.json`）**：汇总 `baselineSha`、采集时间、测试环境、各基线产物绝对路径与 **SHA-256 校验和**及复现命令；随即在账本登记 `P0-BASE` 波次（先取 `snapshot` 得 `<BASELINE_TREE>`，执行 `ledger upsert-wave --wave-id P0-BASE --status done --snapshot-tree <BASELINE_TREE> --snapshot-verified true --metrics "<manifest路径> | sha256:<摘要>"` 与 `ledger checkpoint --wave-id P0-BASE --note "baseline-manifest: <绝对路径>"`），确保跨会话或过夜接力可零丢失复验。**保留与清理权限**：基线目录至少保留至 `full-stop`、归档及用户签收完成；施工与接力期间**严禁执行 Agent 删除或覆写基线目录**；签收后如需清理，须由主控或用户先复核 `baseline-manifest.json` 归档完整与校验和无误，并在交接记录/账本中显式记录删除动作。
 
 ### Phase 1 · 技术决策逆向审计（Decision Challenge）与不变量冻结
 1. **主动质疑每一个既有技术决策**：主控先做 30 秒静态预扫，再按复杂度派 1–2 路只读 Scout，不默认既有依赖、缓存层、并发模型、渲染栈或分层抽象合理，逐项审计：
@@ -80,4 +80,4 @@
 ## 3. 与退出阀及长跑模式的协同
 
 - **退出阀优先**：若目标项目仍处于 0→1 探索原型期、缺少真实业务功能与可复现基线，立即启用退出阀，拒绝执行极限重构，建议退回单 Agent 先做到 85% 验证方向。
-- **叠加 `Long-Run`**：预期总耗时超 1 小时或需过夜无人值守时，账本初始化用 `--mode extreme`（兼容旧 v0.3 驾驶舱时用 `--schema-version 2 --mode long-run`），在 Phase 2 / Phase 3 按**单账本单活跃租约串行切片**（20–40 分钟可恢复段、`wave_ops.py run start/heartbeat/reconcile/stop` 租约、`ledger checkpoint --run` 落盘，禁止同账本并发多次 `run start`）；涉及 UI 样板页拍板须前置完成或安全关租约转 `blocked`（`awaiting_user`）停车等用户确认；主控上下文达 `300K` 依托账本与 `baseline-manifest.json` 强制交接。
+- **叠加 `Long-Run`**：预期总耗时超 1 小时或需过夜无人值守时，账本初始化用 `--mode extreme`（兼容旧 v0.3 驾驶舱时用 `--schema-version 2 --mode long-run`），在 Phase 2 / Phase 3 按**单账本单活跃租约串行切片**（20–40 分钟可恢复段、`wave_ops.py run start/heartbeat/reconcile/stop` 租约、`ledger checkpoint --run` 落盘，禁止同账本并发多次 `run start`）；涉及 UI 样板页拍板须前置完成或安全关租约转 `blocked`（`awaiting_user`）停车等用户确认。

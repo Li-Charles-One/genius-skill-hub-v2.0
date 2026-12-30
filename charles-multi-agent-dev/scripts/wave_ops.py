@@ -1084,11 +1084,27 @@ def _resolve_target_repo(
     return resolve_repo(None)
 
 
+TERMINAL_RUN_STATES = {"timed_out", "failed", "stopped", "completed"}
+
+
 def _archive_run(data: dict[str, Any], run_entry: dict[str, Any]) -> None:
     history = data.setdefault("runHistory", [])
     run_id = run_entry.get("runId")
     if not any(item.get("runId") == run_id for item in history):
         history.append(dict(run_entry))
+
+
+def _clear_terminal_active_run(data: dict[str, Any], *, wave_id: str | None = None) -> bool:
+    active = data.get("activeRun")
+    if not isinstance(active, dict):
+        return False
+    if str(active.get("state", "")).lower() not in TERMINAL_RUN_STATES:
+        return False
+    if wave_id is not None and active.get("waveId") != wave_id:
+        return False
+    _archive_run(data, active)
+    data["activeRun"] = None
+    return True
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
@@ -1275,6 +1291,8 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 data["stage"] = args.stage
             if args.status is not None:
                 data["status"] = args.status
+                if args.status in {"reviewing", "committed", "done", "full-stop"}:
+                    _clear_terminal_active_run(data)
             workspace_id = (getattr(args, "workspace_id", None) or "").strip() or None
             if workspace_id:
                 data["ownerWorkspaceId"] = workspace_id
@@ -1553,7 +1571,15 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             for key, val in (("p0", args.p0), ("p1", args.p1), ("p2", args.p2), ("p3Dropped", args.p3_dropped)):
                 if val is not None:
                     findings[key] = val
-            wave["updatedAt"] = utc_now()
+            now_ts = utc_now()
+            wave["updatedAt"] = now_ts
+            if args.status in {"committed", "done"}:
+                for rev in wave.get("reviewers", []):
+                    if isinstance(rev, dict) and str(rev.get("status", "")).lower() in {"running", "reviewing"}:
+                        rev["status"] = "done"
+                        rev["updatedAt"] = now_ts
+            if args.status in {"executing", "running", "reviewing", "repairing", "committed", "done", "full-stop"}:
+                _clear_terminal_active_run(data, wave_id=args.wave_id)
             audit_entry = None
             if override_violations and override_creds is not None:
                 audit_entry = _append_audit_entry(
@@ -1646,7 +1672,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "lastHeartbeatAt": utc_now(), "state": "running", "lastError": None,
             }
             data["activeRun"] = run
-            wave["status"] = "executing"
+            if wave.get("status") != "repairing":
+                wave["status"] = "executing"
             if args.next_action is not None:
                 wave["nextAction"] = args.next_action
             _set_health(data, heartbeat=True)
@@ -2329,6 +2356,22 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             raise AssertionError("conflicting terminal state must be rejected")
         except RuntimeError:
             pass
+        # Advancing the timed-out wave forward clears stale terminal activeRun while keeping runHistory idempotent.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=None, ledger_action="upsert-wave", wave_id="W1", title=None,
+                status="reviewing", worktree=None, branch=None, workspace_id=None, exec_agent_id=None,
+                model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None,
+                repair_count=None, delta_review_count=None, commit_sha=None, metrics=None, next_action=None,
+                deadline_at=None, pushed=None, depends_on=None, requirements=None, p0=None, p1=None, p2=None,
+                p3_dropped=None, allow_override=False, override_reason=None, actor=None,
+            )) == 0
+        assert load_ledger(ledger_file)["activeRun"] is None
+        cleared_stop_buf = io.StringIO()
+        with contextlib.redirect_stdout(cleared_stop_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
+        cleared_payload = json.loads(cleared_stop_buf.getvalue())
+        assert cleared_payload["idempotent"] is True and cleared_payload["archived"] is True
         # Supersede with a newer run, then confirm stopping the older archived timed_out run is still idempotent.
         with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent_idem2", workspace_id="wks", timeout_sec=1800, next_action="next", force=False)) == 0
@@ -2667,6 +2710,75 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         )
         assert pv_proc.returncode == POLICY_VIOLATION_EXIT, (pv_proc.returncode, pv_proc.stderr)
         results.append({"test": "v3_audited_approval_and_optimistic_revision_lock", "passed": True})
+
+        # 25. run start preserves repairing wave status, and completing a wave auto-closes running/reviewing reviewers.
+        rep_ledger = root / "repairing-and-reviewers.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="init", project="Rep", goal="repair-and-close",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 2",
+                orchestrator_id="orch_rep", context_limit=300000, workspace_id="wks_rep", force=False,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="upsert-wave", wave_id="W1", title="Repair wave",
+                status="pending", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id="wks_wt_1",
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+                snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None,
+                p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None,
+                override_actor=None, override_reason=None,
+            )) == 0
+            # Pending wave transitions to executing on run start.
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), run_action="start", wave_id="W1", agent_id="exec_1",
+                workspace_id="wks_wt_1", timeout_sec=1800, next_action="exec", force=False,
+            )) == 0
+            assert _find_wave(load_ledger(rep_ledger), "W1")["status"] == "executing"
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), run_action="stop", run_id=None, state="completed", error=None,
+            )) == 0
+            # Repairing wave preserves repairing across run start.
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="upsert-wave", wave_id="W1", title=None,
+                status="repairing", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+                snapshot_verified=None, repair_count=1, delta_review_count=None, p0=None, p1=None, p2=None,
+                p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None,
+                override_actor=None, override_reason=None,
+            )) == 0
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), run_action="start", wave_id="W1", agent_id="repair_exec_1",
+                workspace_id="wks_wt_1", timeout_sec=1800, next_action="fix P1", force=False,
+            )) == 0
+            assert _find_wave(load_ledger(rep_ledger), "W1")["status"] == "repairing"
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), run_action="stop", run_id=None, state="completed", error=None,
+            )) == 0
+            # Add running, reviewing, and failed reviewers, then mark wave done -> active reviewers auto-close to done.
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_running", model="codex", status="running", verdict="LGTM",
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_reviewing", model="neon", status="reviewing", verdict=None,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_failed", model="codex", status="failed", verdict="crashed",
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rep_ledger), ledger_action="upsert-wave", wave_id="W1", title=None,
+                status="done", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+                snapshot_verified="true", repair_count=None, delta_review_count=None, p0=0, p1=0, p2=None,
+                p3_dropped=None, commit_sha="abc1234", metrics=None, next_action=None, pushed=None, deadline_at=None,
+                override_actor=None, override_reason=None,
+            )) == 0
+        final_revs = {r["agentId"]: r for r in _find_wave(load_ledger(rep_ledger), "W1")["reviewers"]}
+        assert final_revs["rev_running"]["status"] == "done" and final_revs["rev_running"]["verdict"] == "LGTM"
+        assert final_revs["rev_reviewing"]["status"] == "done" and final_revs["rev_reviewing"]["verdict"] is None
+        assert final_revs["rev_failed"]["status"] == "failed" and final_revs["rev_failed"]["verdict"] == "crashed"
+        results.append({"test": "repairing_lease_preservation_and_reviewer_autoclose", "passed": True})
 
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0

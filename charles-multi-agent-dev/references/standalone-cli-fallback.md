@@ -55,4 +55,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 含 24 项故障注入，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、12 类锁文件失效、幂等 `run stop`、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批。
+- `selftest` 含 25 项故障注入，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、12 类锁文件失效、幂等 `run stop`、`repairing` 租约状态保留与完成自动收口盲审者、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批。

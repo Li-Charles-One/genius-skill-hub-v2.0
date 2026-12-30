@@ -15,7 +15,7 @@ metadata:
 |---|---|---|
 | **快速模式（Fast）** | 1–3 个文件的可控逻辑改动/小修 | 前置门 → 直接写码与定向测 → `snapshot` → 1 轮跨家族内联单审 → 实质修补做 1 轮 `B→C` 差量审 → `full-stop` |
 | **标准波次（Standard）** | 跨模块功能、重构、性能调优、跨仓联调 | 前置门 → 30 秒预扫或按需 Scout → Stage 1 冻结架构与波次 → Stage 2 写码 → Stage 3 双轨验收、分层盲审与 `archive_agent` 回收 → Stage 4–5 → `full-stop` |
-| **分段长任务（Long-Run）** | 数小时或过夜无人值守任务 | **禁单次裸跑整夜 `persistent`**；每段 20–40 分钟 + 租约 → 自动测 → `checkpoint --run` → 新会话接力；主控上下文达 **300K** 强制交接 |
+| **分段长任务（Long-Run）** | 数小时或过夜无人值守任务 | **禁单次裸跑整夜 `persistent`**；每段 20–40 分钟 + 租约 → 自动测 → `checkpoint --run` → 持续推进（上下文由 Agent 原生压缩机制自动管理） |
 | **极限重构（Extreme）** | 存量项目全量架构清债、极限性能压榨与按需 UI 升级（允许质疑并重写旧决策） | 按 `references/extreme-refactor-playbook.md` 执行：前置门（Schema v3 原生 `--mode extreme`，旧 v2 驾驶舱可显式 `--schema-version 2` 兼容）+ 持久化性能/按需 UI 基线清单入账 → 决策逆向审计与契约锁 → R1 架构/性能重构（+ 按需 UI 赛道，先冻样板页）→ 最多追加 2 轮数据驱动压榨（R2/R3，触下限或收益 `<5%` 早停）→ 同口径前后总账 → `full-stop`（长耗时叠加 `Long-Run` 单活跃租约串行切片） |
 
 - **退出阀与底线**：0→1 未验证探索原型（无稳定功能与基线）不适用极限重构与标准多波次，立即启用退出阀退回单 Agent 先做到 85% 验证方向；纯文案/错别字/注释等零逻辑改动免审。
@@ -25,7 +25,7 @@ metadata:
 - **有 `paseo-wave-cockpit` 原生工具时（首选）**：直接使用 `wave_spawn`、`wave_status`、`wave_ledger`、`wave_review_ops`、`wave_run_ops`（由插件 `agent.open.before` 自动注入，受管子代理不暴露以防越权与浪费 Token）。
 - **`wave_spawn` 闭环**：自动绑定可信主控 `parent`、写入 `metadata.waveCockpit`（`managed`/`unattended`/`autoWakeParent`）与展示 `labels`，并对 `codex`/`antigravity` 默认补齐 `modeId: "full-access"`；子代理结束或异常关闭由插件自动 `queue` 唤醒主控（无需手动补 `subscribe_agent`）。
 - **两道编排护栏（best-effort，不替代安全沙箱）**：`agent.permission.before` 自动同步拒绝受管无人值守子代理的交互提问（`request.kind === "question"`）并引导输出 `BLOCKED`（零影响普通聊天）；`workspace.archive.before` 只读缓存投影，对运行中租约或未推送 `full-stop` 交付弹出归档警告。
-- **驾驶舱事件同步与看门狗**：插件服务端持续同步 `.git/wave-cockpit-ledger.json`、Git 状态与主控真实上下文到 `workspace.metadata.waveCockpit`（RPC：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`）；看门狗盯紧 `activeRun.deadlineAt`，超时先停代理并幂等落盘 `timed_out` 后再唤醒主控与推通知。
+- **驾驶舱事件同步与看门狗**：插件服务端持续同步 `.git/wave-cockpit-ledger.json` 与 Git 状态到 `workspace.metadata.waveCockpit`（RPC：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`）；看门狗盯紧 `activeRun.deadlineAt`，超时先停代理并幂等落盘 `timed_out` 后再唤醒主控与推通知。
 - **无插件 / 独立 CLI 环境时**：按需读取 `references/standalone-cli-fallback.md`，用 `<skill-dir>/scripts/wave_ops.py`、`create_agent`（`--workspace-id` 必填）与 `paseo` CLI 完成同等闭环。
 
 ## 七维工程北极星与分阶段主责
@@ -46,7 +46,7 @@ metadata:
 
 | 角色 | 路由与档位 | 核心职责 | 严禁越界 |
 |---|---|---|---|
-| **主控** | `Gemini 4 Neon`（上限 **300K** 强制交接） | 前置门、预扫、Stage 1 冻结、账本与看板同步（`update_steps` / `mermaid`）、双轨验收、调优补审、去重、原子 commit、归档回收 | 自写/调优未补跨家族审直接交付；并行共用目录；自合 `main`/推远端/自建 PR/改 `.agent-memory/` |
+| **主控** | `Gemini 4 Neon` | 前置门、预扫、Stage 1 冻结、账本与看板同步（`update_steps` / `mermaid`）、双轨验收、调优补审、去重、原子 commit、归档回收 | 自写/调优未补跨家族审直接交付；并行共用目录；自合 `main`/推远端/自建 PR/改 `.agent-memory/` |
 | **执行层** | `codex/gpt-6.3-astra`（80% `high`，15% 高耦合 `max`，`modeId: "full-access"`，窗口 `258.4K` 控 `≤180K–200K`；轻任务可按需评估 `opencode` 无弹窗否则退回 Codex） | 干净会话按 6 段 Brief 与实证符号写码、定向测与取证；机械修复 ≤5 次、同波次逻辑返工 ≤2 轮 | 凭记忆猜签名；调用 `asyncQuestions`/`request_user_input` 挂起等人；越界写入；吞告警、凑合补丁、弱化断言；擅跑全量套件；自 `commit`/`merge`/`push` |
 | **盲审 / 会诊 / Scout** | **普通单审（80%）**：Codex 写 → `antigravity/gemini-4-neon (xhigh)`；Neon 写/调优 → `codex/gpt-6.3-astra (high/max)`<br>**高危并行双审（Top 20%）**：仅限并发锁/状态机、异步取消、安全权限/沙箱、持久化/迁移、跨仓破坏性协议 5 类白名单（Neon `xhigh` + Codex `high`/`max` + `--readonly-snapshot`）<br>**全员显式 `modeId: "full-access"`** | 只读审变更包/快照或摸底，紧凑输出（盲审只报 P0/P1 每条 ≤5 行，无硬伤写 `LGTM`）；阻断正常结束输出 `BLOCKED` | 改文件或跑副作用命令；长篇散文暴走；挑 P3 风格洁癖或重翻旧账 |
 
@@ -63,7 +63,7 @@ metadata:
 - `references/standalone-cli-fallback.md`：无插件 / 独立 CLI 环境下的 `wave_ops.py` 与 `paseo` CLI 完整命令兜底。
 - `references/domain-media-perf.md`：音视频、实时渲染、GPU 与 `.app` 量化判据（按需加载）。
 - `references/extreme-refactor-playbook.md`：极限重构模式专属手册（按需加载）。
-- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve` 与审计门禁）、`run`、`selftest`（24 项）。
+- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve` 与审计门禁）、`run`、`selftest`（25 项）。
 - `evals/evals.json`：模式、账本、租约、双环境工具/兜底、驾驶舱与负触发评测集。
 
 ## Output Standard

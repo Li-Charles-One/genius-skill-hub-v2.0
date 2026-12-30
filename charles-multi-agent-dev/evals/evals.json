@@ -46,11 +46,11 @@
       "id": "segmented-long-run-overnight",
       "prompt": "按我们的多 Agent 开发流，我要给这个老项目做一次过夜无人值守的大规模遗留代码清理和接口迁移，能直接给 Codex 开 persistent 跑一整晚吗？怎么保证不卡死、不丢状态且能按时停下来？",
       "trigger_expected": true,
-      "expected_output": "Triggers charles-multi-agent-dev in Segmented Long-Run mode; explicitly rejects leaving a single persistent session running unmonitored all night and splits work into recoverable 20-40 minute segments with automated test closure, wave_ops.py ledger checkpoint persistence, and fresh-session handoff; enforces orchestrator 300K context cap with ledger handoff; forbids execution agents from calling interactive asyncQuestions (requiring clean BLOCKED exit to wake orchestrator); separates mechanical lint/compile/fixture fixes (<=5) from logic rework (<=2); uses Paseo create_heartbeat(maxRuns: 1) to wake the orchestrator for deadline enforcement via MCP cancel_agent (CLI paseo agent stop) + get_agent_status (CLI paseo inspect --json), clarifying that create_schedule spawns an independent agent and does NOT wake the current orchestrator; runs snapshot-verified cross-family blind review before commit and full-stop.",
+      "expected_output": "Triggers charles-multi-agent-dev in Segmented Long-Run mode; explicitly rejects leaving a single persistent session running unmonitored all night and splits work into recoverable 20-40 minute segments with automated test closure and wave_ops.py ledger checkpoint persistence; forbids execution agents from calling interactive asyncQuestions (requiring clean BLOCKED exit to wake orchestrator); separates mechanical lint/compile/fixture fixes (<=5) from logic rework (<=2); uses Paseo create_heartbeat(maxRuns: 1) to wake the orchestrator for deadline enforcement via MCP cancel_agent (CLI paseo agent stop) + get_agent_status (CLI paseo inspect --json), clarifying that create_schedule spawns an independent agent and does NOT wake the current orchestrator; runs snapshot-verified cross-family blind review before commit and full-stop.",
       "rubric": [
-        "Routes to Segmented Long-Run mode (20-40m recoverable segments + wave_ops.py ledger checkpoint + fresh session handoff) instead of overnight naked persistent",
+        "Routes to Segmented Long-Run mode (20-40m recoverable segments + wave_ops.py ledger checkpoint) instead of overnight naked persistent",
         "Correctly uses Paseo create_heartbeat (not create_schedule) to wake the orchestrator and stops via MCP cancel_agent / CLI paseo agent stop + status verification",
-        "Forbids interactive asyncQuestions stalls and enforces orchestrator 300K context handoff cap",
+        "Forbids interactive asyncQuestions stalls and requires clean BLOCKED exit",
         "Preserves wave_ops.py snapshot verification, cross-family blind review, and full-stop"
       ],
       "files": [
