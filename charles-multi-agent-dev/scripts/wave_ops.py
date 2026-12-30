@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -543,7 +544,20 @@ def save_ledger(path: Path, data: dict[str, Any]) -> None:
 
 
 def _lockfile_digest(repo: Path) -> str:
-    names = ("Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "poetry.lock", "uv.lock")
+    names = (
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "poetry.lock",
+        "uv.lock",
+        "Package.resolved",
+        "go.sum",
+        "Podfile.lock",
+        "Gemfile.lock",
+    )
     digest = hashlib.sha256()
     found = False
     for name in names:
@@ -587,7 +601,52 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
                 pass
 
 
-def _run_verification(repo: Path, command: str, tree: str, no_cache: bool) -> dict[str, Any]:
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        proc.kill()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_verification(
+    repo: Path,
+    command: str,
+    tree: str,
+    no_cache: bool,
+    timeout_sec: int = 600,
+) -> dict[str, Any]:
+    if timeout_sec is None:
+        timeout_sec = 600
+    if not isinstance(timeout_sec, int) or timeout_sec <= 0:
+        raise ValueError("--timeout-sec must be a positive integer")
     cache_path = _verify_cache_path(repo)
     key = hashlib.sha256(f"{tree}|{command}|{_lockfile_digest(repo)}".encode("utf-8")).hexdigest()
     with _ledger_lock(cache_path):
@@ -604,26 +663,54 @@ def _run_verification(repo: Path, command: str, tree: str, no_cache: bool) -> di
             hit["cacheKey"] = key
             return hit
     started = time.monotonic()
-    proc = subprocess.run(
+    effective_timeout = float(timeout_sec)
+    proc = subprocess.Popen(
         command,
         shell=True,
         cwd=str(repo),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
+        start_new_session=(os.name != "nt"),
     )
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    try:
+        stdout, stderr = proc.communicate(timeout=effective_timeout)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        _terminate_process_group(proc)
+        try:
+            rem_out, rem_err = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            rem_out, rem_err = "", ""
+        out_part = exc.output if isinstance(exc.output, str) else (exc.output.decode("utf-8", "replace") if exc.output else "")
+        err_part = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+        stdout = (out_part or "") + (rem_out or "")
+        stderr = (err_part or "") + (rem_err or "")
+        returncode = 124
+    finally:
+        if proc.poll() is None:
+            _terminate_process_group(proc)
     duration_ms = int((time.monotonic() - started) * 1000)
-    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    combined = ((stdout or "") + "\n" + (stderr or "")).strip()
+    if timed_out:
+        timeout_note = f"verification timed out after {timeout_sec}s"
+        combined = f"{combined}\n{timeout_note}".strip() if combined else timeout_note
     result = {
         "cached": False,
         "cacheKey": key,
-        "exitCode": proc.returncode,
+        "exitCode": returncode,
         "durationMs": duration_ms,
         "summary": combined[-400:],
         "command": command,
+        **({"timedOut": True} if timed_out else {}),
     }
-    if proc.returncode == 0:
+    if returncode == 0:
         with _ledger_lock(cache_path):
             cache = {}
             if cache_path.exists():
@@ -874,7 +961,13 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         verified_cmd = getattr(args, "run", None) or args.verified_cmd
         result: dict[str, Any] | None = None
         if getattr(args, "run", None):
-            result = _run_verification(target_repo, args.run, snap["tree"], getattr(args, "no_cache", False))
+            result = _run_verification(
+                target_repo,
+                args.run,
+                snap["tree"],
+                getattr(args, "no_cache", False),
+                timeout_sec=getattr(args, "timeout_sec", 600),
+            )
         cp: dict[str, Any] = {
             "at": utc_now(), "waveId": args.wave_id, "tree": snap["tree"], "head": snap["head"],
             "dirty": snap["dirty"], "verifiedCmd": verified_cmd, "note": args.note,
@@ -1057,6 +1150,43 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 0
 
         active = data.get("activeRun")
+        if action == "stop":
+            if args.run_id:
+                if isinstance(active, dict) and active.get("runId") == args.run_id:
+                    if active.get("state") != "running":
+                        if active.get("state") == args.state:
+                            print(json.dumps({"ok": True, "idempotent": True, "activeRun": active}, ensure_ascii=False, indent=2))
+                            return 0
+                        raise RuntimeError(f"Cannot stop a non-running lease (current state: {active.get('state')}).")
+                else:
+                    archived = next(
+                        (item for item in reversed(data.get("runHistory", [])) if isinstance(item, dict) and item.get("runId") == args.run_id),
+                        None,
+                    )
+                    if archived is not None:
+                        if archived.get("state") == args.state:
+                            print(json.dumps({"ok": True, "idempotent": True, "archived": True, "activeRun": archived}, ensure_ascii=False, indent=2))
+                            return 0
+                        raise RuntimeError(f"Run '{args.run_id}' already archived with state '{archived.get('state')}'.")
+                    if not isinstance(active, dict):
+                        raise RuntimeError("No active run in ledger.")
+                    raise RuntimeError(f"Run '{args.run_id}' is not active.")
+            else:
+                if not isinstance(active, dict):
+                    raise RuntimeError("No active run in ledger.")
+                if active.get("state") != "running":
+                    raise RuntimeError("Cannot stop a non-running lease.")
+            active["state"] = args.state
+            active["lastError"] = args.error
+            active["endedAt"] = utc_now()
+            _archive_run(data, active)
+            wave = _find_wave(data, active["waveId"])
+            if args.state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
+                wave["status"] = "blocked"
+            _set_health(data, heartbeat=True)
+            _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps({"ok": True, "idempotent": False, "activeRun": active}, ensure_ascii=False, indent=2))
+            return 0
         if not isinstance(active, dict):
             raise RuntimeError("No active run in ledger.")
         if args.run_id and active.get("runId") != args.run_id:
@@ -1081,20 +1211,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             _save_ledger_unlocked(ledger_path, data)
             print(json.dumps({"ok": True, "expired": expired, "activeRun": active}, ensure_ascii=False, indent=2))
             return 2 if expired else 0
-        if action == "stop":
-            if active.get("state") != "running":
-                raise RuntimeError("Cannot stop a non-running lease.")
-            active["state"] = args.state
-            active["lastError"] = args.error
-            active["endedAt"] = utc_now()
-            _archive_run(data, active)
-            wave = _find_wave(data, active["waveId"])
-            if args.state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
-                wave["status"] = "blocked"
-            _set_health(data, heartbeat=True)
-            _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "activeRun": active}, ensure_ascii=False, indent=2))
-            return 0
         if action == "reconcile":
             if active.get("state") != "running":
                 print(json.dumps({"ok": True, "expired": False, "drift": False, "activeRun": active}, ensure_ascii=False, indent=2))
@@ -1686,6 +1802,106 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert not stale_lock.exists() and not stale_gate.exists()
         results.append({"test": "stale_reclaim_gate_recovery", "passed": True})
 
+        # 17. Idempotent run stop handles repeated same-state stops (active and archived) while rejecting conflicts.
+        idem_buf = io.StringIO()
+        with contextlib.redirect_stdout(idem_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent_idem", workspace_id="wks", timeout_sec=1800, next_action="idem", force=True)) == 0
+        idem_run_id = json.loads(idem_buf.getvalue())["activeRun"]["runId"]
+        first_stop_buf = io.StringIO()
+        with contextlib.redirect_stdout(first_stop_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
+        assert json.loads(first_stop_buf.getvalue())["idempotent"] is False
+        rev_after_stop = load_ledger(ledger_file)["revision"]
+        hist_after_stop = len(load_ledger(ledger_file)["runHistory"])
+        repeat_stop_buf = io.StringIO()
+        with contextlib.redirect_stdout(repeat_stop_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
+        assert json.loads(repeat_stop_buf.getvalue())["idempotent"] is True
+        assert load_ledger(ledger_file)["revision"] == rev_after_stop
+        assert len(load_ledger(ledger_file)["runHistory"]) == hist_after_stop
+        try:
+            cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="completed", error=None))
+            raise AssertionError("conflicting terminal state must be rejected")
+        except RuntimeError:
+            pass
+        # Supersede with a newer run, then confirm stopping the older archived timed_out run is still idempotent.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent_idem2", workspace_id="wks", timeout_sec=1800, next_action="next", force=False)) == 0
+        arch_stop_buf = io.StringIO()
+        with contextlib.redirect_stdout(arch_stop_buf):
+            assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
+        arch_payload = json.loads(arch_stop_buf.getvalue())
+        assert arch_payload["idempotent"] is True and arch_payload["archived"] is True
+        try:
+            cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id="nonexistent-run-id", state="timed_out", error=None))
+            raise AssertionError("unknown runId must be rejected")
+        except RuntimeError:
+            pass
+        results.append({"test": "idempotent_run_stop", "passed": True})
+
+        # 18. Verification command timeout kills the entire child process group (no orphan grandchild).
+        if os.name != "nt":
+            orphan_marker = root / "orphan-alive.txt"
+            orphan_pid_file = root / "orphan.pid"
+            spawn_helper = root / "spawn_orphan.py"
+            spawn_helper.write_text(
+                "import pathlib, subprocess, sys, time\n"
+                f"marker = {repr(str(orphan_marker))}\n"
+                f"pid_file = {repr(str(orphan_pid_file))}\n"
+                "gc = subprocess.Popen([sys.executable, '-c', f'import pathlib, time; time.sleep(2.5); pathlib.Path({marker!r}).write_text(\"alive\")'])\n"
+                "pathlib.Path(pid_file).write_text(str(gc.pid), encoding='utf-8')\n"
+                "time.sleep(10)\n",
+                encoding="utf-8",
+            )
+            child_script = f'{python_cmd} "{spawn_helper}"'
+            timeout_ns = argparse.Namespace(
+                repo=str(repo),
+                file=None,
+                ledger_action="checkpoint",
+                wave_id="W1",
+                verified_cmd=None,
+                run=child_script,
+                no_cache=True,
+                timeout_sec=1,
+                note="timeout-pgroup",
+            )
+            timeout_buf = io.StringIO()
+            with contextlib.redirect_stdout(timeout_buf):
+                rc_timeout = cmd_ledger(timeout_ns)
+            assert rc_timeout == 124, timeout_buf.getvalue()
+            assert "timed out" in json.loads(timeout_buf.getvalue())["checkpoint"]["summary"]
+            assert orphan_pid_file.exists(), "grandchild pid file was not created before timeout"
+            grandchild_pid = int(orphan_pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.2)
+            try:
+                os.kill(grandchild_pid, 0)
+                raise AssertionError(f"grandchild pid {grandchild_pid} survived process-group timeout")
+            except ProcessLookupError:
+                pass
+            assert not orphan_marker.exists()
+            for bad_timeout in (0, -5):
+                try:
+                    _run_verification(repo, f'{python_cmd} -c "print(1)"', snap_c["tree"], True, timeout_sec=bad_timeout)
+                    raise AssertionError(f"non-positive timeout_sec={bad_timeout} must be rejected")
+                except ValueError:
+                    pass
+            results.append({"test": "verification_timeout_process_group_cleanup", "passed": True})
+
+        # 19. Extended lockfile digest invalidates verification cache on yarn.lock mutation.
+        yarn_lock = repo / "yarn.lock"
+        yarn_lock.write_text("# yarn lockfile v1\na@1.0.0:\n", encoding="utf-8")
+        yarn_counter = root / "yarn-verify-count.txt"
+        yarn_counter.write_text("0", encoding="utf-8")
+        yarn_cmd = f'{python_cmd} -c "from pathlib import Path; p=Path({repr(str(yarn_counter))}); p.write_text(str(int(p.read_text())+1))"'
+        snap_before_yarn = compute_snapshot(repo)["tree"]
+        res1 = _run_verification(repo, yarn_cmd, snap_before_yarn, False)
+        res2 = _run_verification(repo, yarn_cmd, snap_before_yarn, False)
+        assert res1["cached"] is False and res2["cached"] is True and yarn_counter.read_text(encoding="utf-8") == "1"
+        yarn_lock.write_text("# yarn lockfile v1\na@2.0.0:\n", encoding="utf-8")
+        res3 = _run_verification(repo, yarn_cmd, snap_before_yarn, False)
+        assert res3["cached"] is False and yarn_counter.read_text(encoding="utf-8") == "2"
+        results.append({"test": "extended_lockfile_cache_invalidation", "passed": True})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1791,6 +2007,7 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--verified-cmd", default=None)
     lc.add_argument("--run", default=None)
     lc.add_argument("--no-cache", action="store_true")
+    lc.add_argument("--timeout-sec", type=int, default=600)
     lc.add_argument("--note", default=None)
 
     for lsub_parser in (li, ls, le, lst, lu, lr, lc):
