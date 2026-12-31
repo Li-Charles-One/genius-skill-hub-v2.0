@@ -34,6 +34,26 @@ def utc_now() -> str:
 SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
 DEFAULT_INIT_SCHEMA_VERSION = 3
 ALLOWED_MODES = ("fast", "standard", "long-run", "extreme")
+ALLOWED_STAGE_STATUSES = (
+    "pending",
+    "scouting",
+    "executing",
+    "reviewing",
+    "repairing",
+    "committed",
+    "done",
+    "blocked",
+    "full-stop",
+)
+ALLOWED_REVIEWER_STATUSES = (
+    "pending",
+    "running",
+    "reviewing",
+    "done",
+    "completed",
+    "blocked",
+    "failed",
+)
 ALLOWED_APPROVAL_DECISIONS = ("approved", "rejected", "changes_requested")
 ALLOWED_APPROVAL_SCOPES = ("full-stop", "wave", "override")
 MAX_REPAIR_ROUNDS = 2
@@ -774,30 +794,52 @@ def save_ledger(path: Path, data: dict[str, Any]) -> None:
         _save_ledger_unlocked(path, data)
 
 
+LOCKFILE_BASENAMES = frozenset({
+    "Cargo.lock",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "uv.lock",
+    "Package.resolved",
+    "go.sum",
+    "Podfile.lock",
+    "Gemfile.lock",
+})
+
+
 def _lockfile_digest(repo: Path) -> str:
-    names = (
-        "Cargo.lock",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-        "poetry.lock",
-        "uv.lock",
-        "Package.resolved",
-        "go.sum",
-        "Podfile.lock",
-        "Gemfile.lock",
+    rel_paths: set[str] = set()
+    ls_res = run_git(
+        repo,
+        ["-c", "core.quotePath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        check=False,
+        text=False,
     )
+    if ls_res.returncode == 0:
+        for raw in ls_res.stdout.split(b"\0"):
+            if not raw:
+                continue
+            rel = raw.decode("utf-8", errors="replace")
+            if Path(rel).name in LOCKFILE_BASENAMES:
+                rel_paths.add(rel)
+    else:
+        for name in LOCKFILE_BASENAMES:
+            if (repo / name).is_file():
+                rel_paths.add(name)
+
     digest = hashlib.sha256()
     found = False
-    for name in names:
-        path = repo / name
+    for rel in sorted(rel_paths):
+        path = repo / rel
         if path.is_file():
             found = True
-            digest.update(name.encode("utf-8"))
+            digest.update(rel.encode("utf-8"))
             digest.update(b"\0")
             digest.update(path.read_bytes())
+            digest.update(b"\0")
     return digest.hexdigest() if found else hashlib.sha256(b"").hexdigest()
 
 
@@ -1245,6 +1287,27 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             initial = load_ledger(ledger_path)
             _find_wave(initial, args.wave_id)
         snap = compute_snapshot(target_repo)
+        expected_tree = (getattr(args, "expected_tree", None) or "").strip() or None
+        if expected_tree is not None and snap["tree"] != expected_tree:
+            drift_files: list[str] = []
+            diff_res = run_git(target_repo, ["diff", "--name-status", expected_tree, snap["tree"]], check=False)
+            if diff_res.returncode == 0:
+                drift_files = [line for line in diff_res.stdout.splitlines() if line.strip()]
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "reason": "tree_drift",
+                        "error": f"Worktree tree drift before checkpoint: expected {expected_tree}, got {snap['tree']}",
+                        "expectedTree": expected_tree,
+                        "actualTree": snap["tree"],
+                        "driftFiles": drift_files,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
         verified_cmd = run_cmd or args.verified_cmd
         result: dict[str, Any] | None = None
         if run_cmd:
@@ -1287,9 +1350,11 @@ def cmd_ledger(args: argparse.Namespace) -> int:
         data = load_ledger(ledger_path)
 
         if args.ledger_action == "set-state":
-            allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
+            allowed = set(ALLOWED_STAGE_STATUSES)
             if args.status is not None and args.status not in allowed:
-                raise ValueError(f"Invalid ledger status: {args.status}")
+                raise ValueError(
+                    f"Invalid ledger status: {args.status!r} (allowed: {', '.join(ALLOWED_STAGE_STATUSES)})"
+                )
             override_violations: list[str] = []
             override_creds: tuple[str, str] | None = None
             if int(data.get("schemaVersion", 2)) >= 3 and args.status in {"committed", "done", "full-stop"}:
@@ -1512,9 +1577,11 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             return 0
 
         if args.ledger_action == "upsert-wave":
-            allowed = {"pending", "scouting", "executing", "reviewing", "repairing", "committed", "done", "blocked", "full-stop"}
+            allowed = set(ALLOWED_STAGE_STATUSES)
             if args.status is not None and args.status not in allowed:
-                raise ValueError(f"Invalid wave status: {args.status}")
+                raise ValueError(
+                    f"Invalid wave status: {args.status!r} (allowed: {', '.join(ALLOWED_STAGE_STATUSES)})"
+                )
             sv = _parse_bool(args.snapshot_verified)
             pushed = _parse_bool(getattr(args, "pushed", None))
             waves: list[dict[str, Any]] = data.setdefault("waves", [])
@@ -1617,18 +1684,60 @@ def cmd_ledger(args: argparse.Namespace) -> int:
 
         if args.ledger_action == "add-reviewer":
             wave = _find_wave(data, args.wave_id)
+            raw_status = getattr(args, "status", None)
+            if raw_status is not None and raw_status not in ALLOWED_REVIEWER_STATUSES:
+                raise ValueError(
+                    f"Invalid reviewer status: {raw_status!r} (allowed: {', '.join(ALLOWED_REVIEWER_STATUSES)})"
+                )
+            p0 = getattr(args, "p0", None)
+            p1 = getattr(args, "p1", None)
+            p2 = getattr(args, "p2", None)
+            for fname, fval in (("--p0", p0), ("--p1", p1), ("--p2", p2)):
+                if fval is not None and fval < 0:
+                    raise ValueError(f"{fname} must be a non-negative integer")
+            has_findings_update = any(v is not None for v in (p0, p1, p2))
+
             reviewers: list[dict[str, Any]] = wave.setdefault("reviewers", [])
             entry = next((r for r in reviewers if r.get("agentId") == args.agent_id), None)
+            is_new = entry is None
             if entry is None:
-                entry = {"agentId": args.agent_id, "model": args.model, "status": args.status, "verdict": args.verdict}
+                entry = {"agentId": args.agent_id, "model": args.model, "status": "running", "verdict": None}
                 reviewers.append(entry)
-            else:
-                if args.model:
-                    entry["model"] = args.model
-                if args.status:
-                    entry["status"] = args.status
-                if args.verdict is not None:
-                    entry["verdict"] = args.verdict
+            elif args.model:
+                entry["model"] = args.model
+
+            findings_obj: dict[str, int] | None = None
+            if has_findings_update:
+                prev_f = entry.get("findings") if isinstance(entry.get("findings"), dict) else {}
+                findings_obj = {
+                    "p0": p0 if p0 is not None else int(prev_f.get("p0", 0) or 0),
+                    "p1": p1 if p1 is not None else int(prev_f.get("p1", 0) or 0),
+                    "p2": p2 if p2 is not None else int(prev_f.get("p2", 0) or 0),
+                }
+                entry["findings"] = findings_obj
+
+            raw_verdict = args.verdict
+            if raw_verdict is not None or has_findings_update:
+                normalized_verdict = _normalize_reviewer_verdict(
+                    raw_verdict if raw_verdict is not None else entry.get("verdict"),
+                    findings_obj,
+                )
+                entry["verdict"] = normalized_verdict
+
+            final_verdict = entry.get("verdict")
+            has_terminal_verdict = (
+                isinstance(final_verdict, str)
+                and bool(final_verdict.strip())
+                and final_verdict.strip().lower() not in {"pending", "in_progress", "running", "reviewing"}
+            ) or has_findings_update
+
+            if raw_status is not None:
+                entry["status"] = raw_status
+            elif has_terminal_verdict:
+                entry["status"] = "done"
+            elif is_new:
+                entry["status"] = "running"
+
             entry["updatedAt"] = utc_now()
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
@@ -1636,6 +1745,29 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             return 0
 
         raise ValueError(f"Unknown ledger action: {args.ledger_action}")
+
+
+def _normalize_reviewer_verdict(verdict: str | None, findings: dict[str, int] | None) -> str | None:
+    cleaned = verdict.strip() if isinstance(verdict, str) else ""
+    low = cleaned.lower()
+    if low == "lgtm":
+        cleaned = "LGTM"
+        low = "lgtm"
+    elif low == "changes-requested":
+        cleaned = "changes_requested"
+        low = "changes_requested"
+
+    if findings is not None:
+        parts: list[str] = []
+        if findings["p0"] > 0:
+            parts.append(f"{findings['p0']} P0")
+        if findings["p1"] > 0:
+            parts.append(f"{findings['p1']} P1")
+        if findings["p2"] > 0:
+            parts.append(f"{findings['p2']} P2")
+        if not cleaned or low in {"changes_requested", "approved", "lgtm", "pending"}:
+            return ", ".join(parts) if parts else "LGTM"
+    return cleaned or None
 
 
 def _parse_iso(value: str | None) -> dt.datetime | None:
@@ -1705,7 +1837,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                         if active.get("state") == args.state:
                             print(json.dumps({"ok": True, "idempotent": True, "activeRun": active}, ensure_ascii=False, indent=2))
                             return 0
-                        raise RuntimeError(f"Cannot stop a non-running lease (current state: {active.get('state')}).")
+                        raise RuntimeError(
+                            f"Cannot stop a non-running lease (runId={active.get('runId')}, current state={active.get('state')})."
+                        )
                 else:
                     archived = next(
                         (item for item in reversed(data.get("runHistory", [])) if isinstance(item, dict) and item.get("runId") == args.run_id),
@@ -1723,7 +1857,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if not isinstance(active, dict):
                     raise RuntimeError("No active run in ledger.")
                 if active.get("state") != "running":
-                    raise RuntimeError("Cannot stop a non-running lease.")
+                    raise RuntimeError(
+                        f"Cannot stop a non-running lease (runId={active.get('runId')}, current state={active.get('state')})."
+                    )
             active["state"] = args.state
             active["lastError"] = args.error
             active["endedAt"] = utc_now()
@@ -1742,8 +1878,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         if action == "heartbeat":
             if active.get("state") != "running":
                 raise RuntimeError("Cannot heartbeat a non-running lease.")
-            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
             wave = _find_wave(data, active["waveId"])
+            extend_sec = getattr(args, "extend_sec", None)
+            if extend_sec is not None:
+                if extend_sec <= 0:
+                    raise ValueError("--extend-sec must be a positive integer")
+                current_deadline = _parse_iso(active.get("deadlineAt"))
+                base_dt = max(now, current_deadline) if current_deadline else now
+                new_deadline = base_dt + dt.timedelta(seconds=extend_sec)
+                active["deadlineAt"] = new_deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                active["lastHeartbeatAt"] = utc_now()
+                active["graceExtensions"] = int(active.get("graceExtensions", 0) or 0) + 1
+                if args.note is not None:
+                    wave["nextAction"] = args.note
+                _set_health(data, heartbeat=True)
+                _save_ledger_unlocked(ledger_path, data)
+                print(json.dumps({"ok": True, "expired": False, "extended": True, "activeRun": active}, ensure_ascii=False, indent=2))
+                return 0
+            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
             if expired:
                 active["state"] = "timed_out"
                 active["endedAt"] = active.get("endedAt") or utc_now()
@@ -2862,6 +3014,127 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         else:
             results.append({"test": "evals_manifest_integrity", "passed": True, "skipped": "standalone"})
 
+        # 28. add-reviewer auto-sets done on terminal verdict, keeps pending running, persists p0/p1/p2, and errors list allowed statuses.
+        rev_auto_ledger = root / "reviewer-auto-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="init", project="RevAuto", goal="reviewer semantics",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_ra", context_limit=300000, workspace_id="wks_ra", force=False,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="upsert-wave", wave_id="W1", title="Rev Auto",
+                status="reviewing", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None,
+                snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None,
+                p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None,
+                override_actor=None, override_reason=None,
+            )) == 0
+            # Pending verdict without explicit status stays running.
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_pending", model="codex/gpt-5.4", status=None, verdict="pending",
+                p0=None, p1=None, p2=None,
+            )) == 0
+            # Lowercase lgtm without explicit status normalizes to LGTM and auto-transitions to done.
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_lgtm", model="codex/gpt-5.4", status=None, verdict="lgtm",
+                p0=0, p1=0, p2=0,
+            )) == 0
+            # Generic changes-requested with p0/p1/p2 stores findings, formats verdict, and auto-transitions to done.
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="rev_findings", model="antigravity/gemini-4", status=None, verdict="changes-requested",
+                p0=1, p1=2, p2=3,
+            )) == 0
+        ra_revs = {r["agentId"]: r for r in _find_wave(load_ledger(rev_auto_ledger), "W1")["reviewers"]}
+        assert ra_revs["rev_pending"]["status"] == "running" and ra_revs["rev_pending"]["verdict"] == "pending"
+        assert ra_revs["rev_lgtm"]["status"] == "done" and ra_revs["rev_lgtm"]["verdict"] == "LGTM"
+        assert ra_revs["rev_lgtm"]["findings"] == {"p0": 0, "p1": 0, "p2": 0}
+        assert ra_revs["rev_findings"]["status"] == "done" and ra_revs["rev_findings"]["verdict"] == "1 P0, 2 P1, 3 P2"
+        assert ra_revs["rev_findings"]["findings"] == {"p0": 1, "p1": 2, "p2": 3}
+        # Invalid status error explicitly lists allowed values.
+        try:
+            cmd_ledger(argparse.Namespace(
+                repo=None, file=str(rev_auto_ledger), ledger_action="set-state", stage=None, status="verifying",
+                mode=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False,
+                workspace_id=None, override_actor=None, override_reason=None,
+            ))
+            raise AssertionError("invalid status must raise ValueError")
+        except ValueError as exc:
+            assert "allowed:" in str(exc) and "reviewing" in str(exc)
+        results.append({"test": "reviewer_autodone_findings_and_allowed_status_errors", "passed": True})
+
+        # 29. checkpoint --expected-tree blocks on drift (exit 2) before running verification, and heartbeat --extend-sec grants grace.
+        cur_tree = compute_snapshot(repo)["tree"]
+        cp_drift_marker = root / "should-not-run.txt"
+        drift_cp_buf = io.StringIO()
+        with contextlib.redirect_stdout(drift_cp_buf):
+            rc_drift = cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd=None, exit_code=None,
+                run=f'{python_cmd} -c "from pathlib import Path; Path({repr(str(cp_drift_marker))}).write_text(\'ran\')"',
+                no_cache=True, timeout_sec=30, note="drift test", expected_tree="0" * 40,
+            ))
+        assert rc_drift == 2
+        assert json.loads(drift_cp_buf.getvalue())["reason"] == "tree_drift"
+        assert not cp_drift_marker.exists()
+        assert len(load_ledger(rev_auto_ledger)["checkpoints"]) == 0
+        # Matching expected_tree records cleanly.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd="cargo test", exit_code=0, run=None,
+                no_cache=False, timeout_sec=30, note="match test", expected_tree=cur_tree,
+            )) == 0
+        assert len(load_ledger(rev_auto_ledger)["checkpoints"]) == 1
+        # run heartbeat --extend-sec extends even an expired running lease and increments graceExtensions.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), run_action="start", wave_id="W1",
+                agent_id="exec_grace", workspace_id="wks_ra", timeout_sec=60, next_action="compile", force=False,
+            )) == 0
+        with _ledger_lock(rev_auto_ledger):
+            gd = load_ledger(rev_auto_ledger)
+            gd["activeRun"]["deadlineAt"] = "2000-01-01T00:00:00Z"
+            _save_ledger_unlocked(rev_auto_ledger, gd)
+        ext_hb_buf = io.StringIO()
+        with contextlib.redirect_stdout(ext_hb_buf):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), run_action="heartbeat",
+                run_id=None, note="grace granted", extend_sec=300,
+            )) == 0
+        ext_hb = json.loads(ext_hb_buf.getvalue())
+        assert ext_hb["extended"] is True and ext_hb["expired"] is False
+        assert ext_hb["activeRun"]["graceExtensions"] == 1
+        assert _parse_iso(ext_hb["activeRun"]["deadlineAt"]) > dt.datetime.now(dt.timezone.utc)
+        results.append({"test": "checkpoint_expected_tree_and_heartbeat_grace_extension", "passed": True})
+
+        # 30. Monorepo subdirectory lockfiles (Cargo.lock / Package.resolved) invalidate verification cache.
+        nested_pkg = repo / "crates" / "core"
+        nested_pkg.mkdir(parents=True, exist_ok=True)
+        nested_cargo_lock = nested_pkg / "Cargo.lock"
+        nested_cargo_lock.write_text("# lock v1\n", encoding="utf-8")
+        macos_pkg = repo / "macos"
+        macos_pkg.mkdir(parents=True, exist_ok=True)
+        nested_swift_lock = macos_pkg / "Package.resolved"
+        nested_swift_lock.write_text('{"version": 2, "pins": []}\n', encoding="utf-8")
+        mono_counter = root / "mono-verify-count.txt"
+        mono_counter.write_text("0", encoding="utf-8")
+        mono_cmd = f'{python_cmd} -c "from pathlib import Path; p=Path({repr(str(mono_counter))}); p.write_text(str(int(p.read_text())+1))"'
+        snap_mono = compute_snapshot(repo)["tree"]
+        m1 = _run_verification(repo, mono_cmd, snap_mono, False)
+        m2 = _run_verification(repo, mono_cmd, snap_mono, False)
+        assert m1["cached"] is False and m2["cached"] is True and mono_counter.read_text(encoding="utf-8") == "1"
+        nested_cargo_lock.write_text("# lock v2\n", encoding="utf-8")
+        m3 = _run_verification(repo, mono_cmd, snap_mono, False)
+        assert m3["cached"] is False and mono_counter.read_text(encoding="utf-8") == "2"
+        nested_swift_lock.write_text('{"version": 2, "pins": [{"identity": "x"}]}\n', encoding="utf-8")
+        m4 = _run_verification(repo, mono_cmd, snap_mono, False)
+        assert m4["cached"] is False and mono_counter.read_text(encoding="utf-8") == "3"
+        results.append({"test": "monorepo_nested_lockfile_cache_invalidation", "passed": True})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -2989,8 +3262,11 @@ def build_parser() -> argparse.ArgumentParser:
     lr.add_argument("--wave-id", required=True)
     lr.add_argument("--agent-id", required=True)
     lr.add_argument("--model", default=None)
-    lr.add_argument("--status", default="running")
+    lr.add_argument("--status", default=None)
     lr.add_argument("--verdict", default=None)
+    lr.add_argument("--p0", type=int, default=None)
+    lr.add_argument("--p1", type=int, default=None)
+    lr.add_argument("--p2", type=int, default=None)
 
     lc = lsub.add_parser("checkpoint")
     lc.add_argument("--wave-id", required=True)
@@ -3000,6 +3276,7 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--no-cache", action="store_true")
     lc.add_argument("--timeout-sec", type=int, default=600)
     lc.add_argument("--note", default=None)
+    lc.add_argument("--expected-tree", default=None)
 
     for lsub_parser in (li, ls, le, lst, lm, la, lu, lr, lc):
         lsub_parser.add_argument("--repo", default=argparse.SUPPRESS)
@@ -3025,6 +3302,7 @@ def build_parser() -> argparse.ArgumentParser:
     rheart.add_argument("--file", default=argparse.SUPPRESS)
     rheart.add_argument("--run-id", default=None)
     rheart.add_argument("--note", default=None)
+    rheart.add_argument("--extend-sec", type=int, default=None)
     rstop = rsub.add_parser("stop")
     rstop.add_argument("--repo", default=argparse.SUPPRESS)
     rstop.add_argument("--file", default=argparse.SUPPRESS)

@@ -7,7 +7,7 @@
 1. **主控先做 30 秒确定性预扫**：用 `codegraph` / `rg` 扫清拟删改符号的全仓引用（含 `docs/`、测试辅助与打包脚本）、全局硬编码计数/Schema 断言、可复用原语与精确 `file:line` 签名。
 2. **按需启用只读 Scout**：仅在多子系统复杂调用链、疑难性能/并发、陌生目录或跨仓协议时派 1–2 路只读 Scout（预算 3–6 分钟；支持 Wave N 期间流水线预跑 Wave N+1 Scout；全员 `modeId: "full-access"`，只读由 Prompt 与 `verify` 保障）。Scout 固定交付 4 项：① `file:line` 实证符号与最小复现；② 全仓关联断言/`docs` 断链清单；③ 可复用原语清单；④ 建议读写白名单与风险边界。
 3. **脏工作树安全闸门**：先调 `wave_review_ops(action:"snapshot")`（无插件跑 `scripts/wave_ops.py snapshot`）。脏工作树严禁在主目录派发写码：无关 WIP 留在原目录另开隔离 worktree；相关前置草稿先用 `dirty-pack` 无损冻结 `wip.patch` 与 `manifest.json` 再导入隔离 worktree。并行 worktree 的 `baseBranch` 必须是完整 `refs/heads/<feature-branch>`（配独立构建缓存与测试目录）。
-4. **单波次控宽与架构冻结**：Stage 1 冻结架构防漂移 4 维（高内聚 `SSOT`/低依赖窄接口/易维护零告警/强拓展 `YAGNI`）与 `R1..Rn`；单波次控在 1–3 个核心目录、约 300–500 行有效变动、单会话 **`≤180K–200K`**（Codex 窗口 `258.4K`）。返工时若原会话 `>150K` 或已 `closed` 直接开干净 Repair 会话。跨仓任务在 Wave 1 冻结上游契约，每会话只写单一工作区。
+4. **单波次控宽、Fast 升级阀与架构冻结**：Stage 1 冻结架构防漂移 4 维（高内聚 `SSOT`/低依赖窄接口/易维护零告警/强拓展 `YAGNI`）与 `R1..Rn`；单波次控在 1–3 个核心目录、约 300–500 行有效变动、单会话 **`≤180K–200K`**（Codex 窗口 `258.4K`）。**快速模式硬升级阀**：当预期改动 `>5` 个文件或 `>300` 行有效变动，或同时跨越核心引擎与 UI 层时，立即向用户提示升级为标准波次拆解（禁把整批大规模改动硬塞进单波 Fast）。返工时若原会话 `>150K` 或已 `closed` 直接开干净 Repair 会话。跨仓任务在 Wave 1 冻结上游契约，每会话只写单一工作区。
 
 ## 2. 纯双家族模型档位与派发规则
 
@@ -26,11 +26,11 @@
 ## 3. Paseo 驾驶舱、看板卫生与长跑租约
 
 - **实时可视化与归档**：每次 Stage/Wave 切换调 `update_steps`；波次拓扑用 `mermaid` 直绘；子代理规范短标题（`[W1·Exec]` / `[W1·Review·Neon]`）与 `labels`（`wave`/`role`/`tier`）。账本必须绑定 `--workspace-id`（`wave_ledger(action:"init")` 自动补齐），跨仓保留显式 `ledgerPath`。原子提交后立即 `archive_agent` 清理看板，面板「一键清理归档」会先保护运行中/主控/当前会话。
-- **插件工具与护栏闭环（`paseo-wave-cockpit`）**：
-  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒）、`wave_status`（账本/Git/返工预算 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`/`migrate`/`approve`；`upsert-wave` 用 `workspaceId` 定位账本、用可选 `waveWorkspaceId` 记录隔离 worktree，波次置为 `committed`/`done` 自动收口未结束的 `running`/`reviewing` 盲审者，`add-reviewer` 的 `verdict` 统一写 `"X P0, Y P1"` 或 `"LGTM"` 留存历史拦截）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint` 支持 `runCmd` 直跑缓存或 `verifiedCmd` + `exitCode` 补录流式验证，以及 `run start/heartbeat/reconcile/stop`，`start` 自动保留波次 `repairing` 状态并按 `agentId` 解析真实 `workspaceId`）。插件 `agent.open.before` 同时向主控会话注入紧凑参数速查（非磁盘 `mcp/paseo/wave_*.json`），写操作成功后立即刷新 `workspace.metadata.waveCockpit`。
-  - 过夜看门狗与两道护栏：看门狗盯紧 `activeRun.deadlineAt`，超时硬停代理、先幂等落盘 `timed_out` 再唤醒主控与推通知（`BLOCKED`/超时/`full-stop` 自动通知）；`agent.permission.before` 自动拦截受管无人值守子代理的 `request_user_input_async` 等交互提问；`workspace.archive.before` 对活跃租约与未推送 `full-stop` 交付弹出归档警告。
+- **插件工具与护栏闭环（`paseo-wave-cockpit` v0.5+）**：
+  - 5 个原生工具：`wave_spawn`（受管派发 + 自动唤醒；强制 `provider` 为 `provider/model`，`tier` 仅盲审档位 `single|dual`，可选 `recordInLedger: true` + `leaseTimeoutSec` 合批落盘盲审者/执行者与租约）、`wave_status`（账本/Git/返工预算 + `schemaVersion`/`upgradeRecommended` 升级提示 + 只读交接包）、`wave_ledger`（`init`/`set-state`/`upsert-wave`/`add-reviewer`/`migrate`/`approve`；`set-state`/`upsert-wave` 强校合法状态枚举 `pending|scouting|executing|reviewing|repairing|committed|done|blocked|full-stop`，`upsert-wave` 用 `workspaceId` 定位账本、用可选 `waveWorkspaceId` 记录隔离 worktree，波次置为 `committed`/`done` 自动收口未结束盲审者；`add-reviewer` 支持 `p0`/`p1`/`p2` 且带终态 `verdict` 时自动置 `status: "done"`，不适用参数在返回 `ignoredFields` 中显式提示）、`wave_review_ops`（`snapshot`/`verify`/`dirty-pack`/`export-review`）、`wave_run_ops`（`checkpoint` 支持 `expectedTree` 执行前防漂移、`runCmd` 短测缓存或 `verifiedCmd` + `exitCode` 补录流式验证，以及 `run start/heartbeat/reconcile/stop`，`start` 自动保留波次 `repairing` 状态并按 `agentId` 解析真实 `workspaceId`，`heartbeat` 支持 `extendSec` 延长租约）。插件 `agent.open.before` 同时向主控会话注入紧凑参数速查（非磁盘 `mcp/paseo/wave_*.json`），写操作成功后立即刷新 `workspace.metadata.waveCockpit` 并确认 watcher 签名避免重复扫描。
+  - 过夜看门狗与两道护栏：看门狗盯紧 `activeRun.deadlineAt`——若执行代理在到期前 90s 内仍有活跃进展且无待决提问，自动单次宽限 `+5m`（`run heartbeat --extend-sec`），避免中断正在跑的编译/测试；真超时先抑制 `turn.after(canceled)` 重复唤醒、硬停代理、先幂等落盘 `timed_out` 再仅发 1 条带停止前末条输出摘要的超时唤醒与推通知（`BLOCKED`/超时/`full-stop` 自动通知）；`agent.permission.before` 自动拦截受管无人值守子代理的 `request_user_input_async` 等交互提问；`workspace.archive.before` 对活跃租约与未推送 `full-stop` 交付弹出归档警告。唤醒摘要按角色分级（盲审/Scout/顾问 5,000 字，执行层 2,500 字），减少额外 `get_agent_activity` 拉取。
   - 无插件环境使用 `references/standalone-cli-fallback.md` 中的 `emit-paseo-metadata` + `update_workspace`、`create_heartbeat` 与 `wave_ops.py` CLI 兜底。
-- **长跑硬边界**：严禁单次裸跑整夜 `persistent`，拆成 20–40 分钟小段并挂 `wave_run_ops(action:"start")` 租约（必填 `agentId`，插件会自动按 `agentId` 解析其真实 `workspaceId`），段末真跑 `wave_run_ops(action:"checkpoint", runCmd:"...")`（独立进程组超时保护 + 12 类锁文件缓存，失败清旧缓存）；上下文由各 Agent 原生压缩管理，无需人为按 300K 强切主控会话。`reconcile` 遇超时或树漂移返回退出码 `2` 并置波次 `blocked`。
+- **长跑与重编译租约基线**：严禁单次裸跑整夜 `persistent`，拆成 20–40 分钟小段并挂 `wave_run_ops(action:"start")` 租约（必填 `agentId`，插件自动解析真实 `workspaceId`）。**重编译/混合语言仓库（Rust / Swift / C++ / Xcode）执行租约下限 `≥1800s`（30m），严禁设 `900s` 触发构建中途误杀**；常规 Standard 短波次可按需挂租约，Long-Run 必挂租约。段末按耗时选择 `checkpoint`：`<30s` 可缓存快测用 `runCmd`（独立进程组超时保护 + 12 类锁文件递归扫描含 Monorepo 子目录，失败清旧缓存），重型/流式测试跑完后 1 秒用 `verifiedCmd + exitCode` 补录（均支持 `expectedTree` 防漂移）。上下文由各 Agent 原生压缩管理，无需人为按 300K 强切主控会话。`reconcile` 遇超时或树漂移返回退出码 `2` 并置波次 `blocked`。
 
 ## 4. 波次下发 Brief 6 段标准模板（含六大红线）
 
@@ -67,8 +67,19 @@
 仅作本轮最终正常回复输出（禁 `send_agent_prompt`）：① `R1..Rn` 对照、完整变更清单、复用原语与清理旧路径；② 最终一次构建/快测/取证真实输出摘要、产物路径与修复轮次；③ 留给主控的 2–4 个风险关注点（或 `BLOCKED` 阻塞点与备选方案）。
 ```
 
+### Repair Brief 精简模板（≤10 行 · 专防修补发散与次生回归）
+
+```markdown
+# Repair <Wave-ID> · Round <1|2>（基线 TREE_B=<sha>）
+- 工作区与分支：`<绝对路径>` / `<branch>`（禁 commit/push/交互提问；只改下方白名单）
+- 聚焦硬伤（≤6 条，仅 P0/P1）：
+  1. `[P0/P1] file:line · 根因 · 最小修复动作`
+- 明确不动（Deferred P2 / 防发散红线）：`<列出延后的 P2 与已通过模块>` — 严禁顺手捎带 P2、重构已通过代码或新抽共享抽象。
+- 必跑验证：`<仅指定定向回归测试 + 零告警编译命令>`；全绿即停，回复逐条对照与命令原值摘要。
+```
+
 ## 5. 导出审查、返工熔断与自测
 
-- **返工硬上限与 Repair 降噪（绑定波次，换会话不重置）**：同波次逻辑返工最多 **2 轮**，单作者修补，Repair Brief 只列聚焦 P0/P1（≤6 条）并禁重构已通过部分；**单轮 `>4` 项或跨模块高耦合 Repair 严禁捎带 P2 或顺手新抽共享抽象**。普通波次限 1 轮 `B→C` 差量审，仅 `B→C` 检出确认 P0 时允许通过 v3 `overrideReason` 审计触发至多 1 次定向 `C→D` 核验（禁 `D→E`）。安全回退仅允许初始干净且独占的 worktree，否则完整保留现场标 `BLOCKED` 转跨家族只读会诊。
-- **快照与截断保护**：派审前 `snapshot` 冻 `TREE_B` 并 `export-review`（高危双审加 `readonlySnapshot`），修补后只导 `fromTree: TREE_B` 的 `B→C` 差量；`maxBytes` 超限默认退出码 `3` 并返回 `filesBySize`，仅显式 `allowTruncate` 截断；审后与提交前均验 `verify(expectedTree: TREE_B, checkStaged: true)`，且提交前用 `checkpoint`（`runCmd` 或 `verifiedCmd` + `exitCode`）落盘验证证据。
-- **自测**：改动 `scripts/wave_ops.py` 后必跑 `python3 scripts/wave_ops.py selftest`（27 项故障注入与评测清单校验全绿）。
+- **返工硬上限与 Repair 降噪（绑定波次，换会话不重置）**：同波次逻辑返工最多 **2 轮**，单作者修补，使用上方 Repair Brief 只列聚焦 P0/P1（≤6 条）并禁重构已通过部分；**单轮 `>4` 项或跨模块高耦合 Repair 严禁捎带 P2 或顺手新抽共享抽象**。普通波次限 1 轮 `B→C` 差量审，仅 `B→C` 检出确认 P0 时允许通过 v3 `overrideReason` 审计触发至多 1 次定向 `C→D` 核验（禁 `D→E`）。安全回退仅允许初始干净且独占的 worktree，否则完整保留现场标 `BLOCKED` 转跨家族只读会诊。
+- **快照与截断保护**：派审前 `snapshot` 冻 `TREE_B` 并 `export-review`（高危双审加 `readonlySnapshot`），修补后只导 `fromTree: TREE_B` 的 `B→C` 差量；`maxBytes` 超限默认退出码 `3` 并返回 `filesBySize`，仅显式 `allowTruncate` 截断；审后与提交前均验 `verify(expectedTree: TREE_B, checkStaged: true)`，且提交前用 `checkpoint`（带 `expectedTree` 防漂移，`runCmd` 或 `verifiedCmd` + `exitCode`）落盘验证证据。
+- **自测**：改动 `scripts/wave_ops.py` 后必跑 `python3 scripts/wave_ops.py selftest`（30 项故障注入与评测清单校验全绿）。

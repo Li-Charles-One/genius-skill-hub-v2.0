@@ -358,13 +358,13 @@
     },
     {
       "id": "paseo-v03-server-sync-and-watchdog",
-      "prompt": "安装 paseo-wave-cockpit v0.3 后，请说明服务端如何同步波次状态，以及过夜看门狗和面板一键操作如何收口。",
+      "prompt": "安装 paseo-wave-cockpit 插件后，请说明服务端如何同步波次状态，以及过夜看门狗（含活跃进展宽限与单次合并唤醒）和面板一键操作如何收口。",
       "trigger_expected": true,
-      "expected_output": "Explains that thin server hooks sync .git/wave-cockpit-ledger.json, live Git commit/push status, and the orchestrator contextWindowUsedTokens into workspace.metadata.waveCockpit, with emit-paseo-metadata plus update_workspace as the no-plugin fallback; covers activeRun.deadlineAt watchdog hard-stop, request_user_input_async unblock, queue plus desktop/mobile notifications, BLOCKED/context >=90%/full-stop alerts, and refresh/archive/stop-segment one-click actions.",
+      "expected_output": "Explains that server hooks and LedgerWatcher sync .git/wave-cockpit-ledger.json and live Git commit/push status into workspace.metadata.waveCockpit (with watcher acknowledgment avoiding redundant post-tool rescans, and emit-paseo-metadata + update_workspace as the no-plugin fallback); notes that context compaction is managed natively by each agent (no artificial 90% context nag); covers activeRun.deadlineAt watchdog single active-progress grace (+5m when running and updated within 90s), single merged timeout wakeup with last assistant excerpt (suppressing duplicate canceled turn.after wakeup), request_user_input_async guardrail denial, BLOCKED/timeout/full-stop alerts, and panel actions (sync, 一键清理归档, stop-agent, v3 approve, and v2->v3 migrate).",
       "rubric": [
-        "Describes server-side automatic waveCockpit sync and the explicit CLI fallback",
-        "Describes deadline watchdog hard-stop, queue reminder, and desktop/mobile notifications",
-        "Describes alerts for BLOCKED, 90% context, full-stop and the three panel actions"
+        "Describes server-side automatic waveCockpit sync, watcher dedup, and the explicit CLI fallback without legacy 90% context nags",
+        "Describes deadline watchdog single active-progress grace, single merged timeout wakeup with excerpt, and desktop/mobile notifications",
+        "Describes BLOCKED/timeout/full-stop alerts and panel actions including wave-cockpit.sync, 一键清理归档, and v3 upgrade/approval"
       ],
       "files": [
         "SKILL.md",
@@ -724,6 +724,76 @@
         {
           "type": "contains",
           "value": "D→E"
+        }
+      ]
+    },
+    {
+      "id": "fast-mode-scale-upgrade-and-repair-isolation",
+      "prompt": "本来想走多 Agent 快速模式（Fast）顺手修个小问题，结果预扫发现要改 12 个文件、600 行代码且同时动 Rust 引擎和 macOS Swift UI；另外这个仓库跑全量构建测试要 10 分钟，开执行租约和写 Repair Brief 有什么硬规矩？",
+      "trigger_expected": true,
+      "expected_output": "Triggers the Fast Mode hard scale upgrade valve (>5 files or >300 effective lines or crossing core engine + UI boundaries) and prompts the user to upgrade to Standard multi-wave splitting instead of stuffing everything into a single Fast wave; enforces >=1800s lease timeout floor for heavy-compile Rust/Swift repos (forbidding 900s mid-build kills); uses the compact Repair Brief template isolating <=6 focused P0/P1 items while explicitly listing deferred P2 items as untouched; prefers verifiedCmd + exitCode for >30s streaming suites over --run.",
+      "rubric": [
+        "Activates the Fast Mode scale upgrade valve (>5 files / >300 lines / cross engine+UI) and upgrades to Standard wave splitting",
+        "Sets heavy-compile Rust/Swift lease timeout >=1800s instead of 900s",
+        "Uses compact Repair Brief isolating focused P0/P1 items and explicitly locking out deferred P2",
+        "Routes >30s streaming checks through checkpoint verifiedCmd + exitCode"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "标准波次"
+        },
+        {
+          "type": "contains",
+          "value": "1800s"
+        },
+        {
+          "type": "contains",
+          "value": "Repair Brief"
+        },
+        {
+          "type": "contains",
+          "value": "Deferred P2"
+        }
+      ]
+    },
+    {
+      "id": "tool-guardrails-autodone-expected-tree-and-monorepo-cache",
+      "prompt": "使用 paseo-wave-cockpit 原生工具派发子代理、登记盲审结论并记录带防漂移的 checkpoint 时，有哪些强校验和自动化特性？如果项目是 Monorepo 子目录含 Cargo.lock 和 Package.resolved，checkpoint 缓存会不会失效？",
+      "trigger_expected": true,
+      "expected_output": "Explains native tool protocol guardrails: wave_spawn requires provider/model format, keeps tier strictly for review tier (single|dual) rather than thinkingOptionId, and supports optional recordInLedger (+ leaseTimeoutSec); wave_ledger validates legal status enums, forwards p0/p1/p2 on add-reviewer and auto-sets status='done' on terminal verdicts, and surfaces inapplicable fields via ignoredFields; wave_run_ops(checkpoint) accepts expectedTree to abort on tree drift (exit 2) before executing tests; wave_ops.py recursively hashes 12 lockfile types across monorepo subdirectories (such as crates/*/Cargo.lock and macos/Package.resolved) so nested lockfile edits accurately invalidate cached verification results.",
+      "rubric": [
+        "Covers wave_spawn provider/model enforcement, tier vs thinkingOptionId, and optional recordInLedger",
+        "Covers wave_ledger legal status validation, add-reviewer p0/p1/p2 + auto-done, and ignoredFields feedback",
+        "Covers checkpoint expectedTree pre-verification drift guard and monorepo nested lockfile cache invalidation"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/standalone-cli-fallback.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "provider/model"
+        },
+        {
+          "type": "contains",
+          "value": "recordInLedger"
+        },
+        {
+          "type": "contains",
+          "value": "expectedTree"
+        },
+        {
+          "type": "contains",
+          "value": "ignoredFields"
         }
       ]
     }

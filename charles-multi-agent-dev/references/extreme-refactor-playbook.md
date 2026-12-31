@@ -1,6 +1,6 @@
 # 极限重构模式手册（Extreme Refactor Playbook）
 
-本文件是 **极限重构模式（Extreme）** 的专属操作真源，仅在用户发起全量架构清债、极限性能压榨或架构/性能/体验综合重构时按需加载。本模式完整继承 `references/wave-dispatch-playbook.md`（隔离 worktree、纯双家族路由、6 段 Brief、Paseo v0.3）与 `references/review-and-perf-checklist.md`（双轨验收、反假绿五点、快照盲审与护栏一进一出）；涉及音视频、实时渲染或 `.app` 时同步加载 `references/domain-media-perf.md`；总耗时超 1 小时或过夜执行时叠加 `Long-Run` 20–40 分钟切片与租约。
+本文件是 **极限重构模式（Extreme）** 的专属操作真源，仅在用户发起全量架构清债、极限性能压榨或架构/性能/体验综合重构时按需加载。本模式完整继承 `references/wave-dispatch-playbook.md`（隔离 worktree、纯双家族路由、6 段 Brief、Paseo 驾驶舱 v0.5+）与 `references/review-and-perf-checklist.md`（双轨验收、反假绿五点、快照盲审与护栏一进一出）；涉及音视频、实时渲染或 `.app` 时同步加载 `references/domain-media-perf.md`；总耗时超 1 小时或过夜执行时叠加 `Long-Run` 20–40 分钟切片与租约。
 
 ---
 
@@ -16,7 +16,7 @@
 ### 四大硬护栏（防失控与防假优化）
 1. **零功能回退（Behavior Lock）**：允许质疑并推倒重写坏架构，但**严禁以牺牲核心功能、边界正确性或稳定性换跑分**。凡批准推倒重写的模块，动刀前必须先冻结黑盒契约测试、异常测试与回归基线。
 2. **双指标平衡**：压榨任一指标时不得明显恶化另一关键指标（例如为提速引入无上限缓存打爆内存，或为降内存导致核心路径严重抖动）。
-3. **赛道硬隔离与并发约束**：**基线封存 → 架构清债与首轮性能（R1） → 按需 UI/UX 升级 → 二次性能压榨（R2/R3）** 分赛道串行推进；常规有人值守阶段可在赛道内按模块拆并行 worktree，**但叠加 `Long-Run` 租约切片时，因 `wave_ops.py` 与 `paseo-wave-cockpit` v0.3 的 `activeRun` 为单槽，同账本同一时刻仅允许 1 个活跃运行段（各波次串行切片，禁止同账本并发多次 `run start`）**；**严禁把大架构改写、底层性能压榨与全局 UI 重做混在同一波次**。
+3. **赛道硬隔离与并发约束**：**基线封存 → 架构清债与首轮性能（R1） → 按需 UI/UX 升级 → 二次性能压榨（R2/R3）** 分赛道串行推进；常规有人值守阶段可在赛道内按模块拆并行 worktree，**但叠加 `Long-Run` 租约切片时，因 `wave_ops.py` 与 `paseo-wave-cockpit` 的 `activeRun` 为单槽，同账本同一时刻仅允许 1 个活跃运行段（各波次串行切片，禁止同账本并发多次 `run start`）**；**严禁把大架构改写、底层性能压榨与全局 UI 重做混在同一波次**。
 4. **收益递减早停阀（Diminishing-Returns Stop）**：在二次压榨阶段，若最新 Profile 表明剩余瓶颈已触及硬件/OS/SDK 物理下限，或下一轮核心指标预期收益 `<5%` 且引入明显复杂度/回归风险，必须**立即早停并如实汇报当前最优解与下限成因**，禁止无效空转。
 
 ---
@@ -24,7 +24,7 @@
 ## 2. 五阶段执行闭环（Phase 0 → Phase 4）
 
 ### Phase 0 · 安全起点、账本映射与基线封存（Baseline Pack）
-1. **安全起点与账本映射**：严禁在 `main` 施工。运行 `scripts/wave_ops.py snapshot` 核对工作树；若有未提交 WIP 先判归属——相关改动在独立特性分支落起点快照或用 `dirty-pack` 无损冻结并迁入隔离 worktree，记录初始 `BASELINE_SHA`。执行 `ledger init` 时，Schema v3 + `paseo-wave-cockpit` v0.4 原生支持 `--mode extreme`（并可附加 `--extreme-round R1 --extreme-max-rounds 3 --extreme-baseline "..." --extreme-ui-track true|false`）；仅对接旧 v0.3（`schemaVersion: 2`）环境时按需传 `--schema-version 2 --mode standard|long-run` 兼容，并在 `--stage "Extreme · Phase 0"` 与波次编号（`P0-BASE` / `R1-*` / `UI-*` / `R2-*` / `R3-*`）中显式标识极限重构阶段。
+1. **安全起点与账本映射**：严禁在 `main` 施工。运行 `scripts/wave_ops.py snapshot` 核对工作树；若有未提交 WIP 先判归属——相关改动在独立特性分支落起点快照或用 `dirty-pack` 无损冻结并迁入隔离 worktree，记录初始 `BASELINE_SHA`。执行 `ledger init` 时，Schema v3 + `paseo-wave-cockpit` v0.5+ 原生支持 `--mode extreme`（并可附加 `--extreme-round R1 --extreme-max-rounds 3 --extreme-baseline "..." --extreme-ui-track true|false`）；仅对接旧 `schemaVersion: 2` 驾驶舱环境时按需传 `--schema-version 2 --mode standard|long-run` 兼容，并在 `--stage "Extreme · Phase 0"` 与波次编号（`P0-BASE` / `R1-*` / `UI-*` / `R2-*` / `R3-*`）中显式标识极限重构阶段。
 2. **落盘持久化基线包并入账**（默认写入 `<git-common-dir>/extreme-refactor-baseline/<run-tag>/`——即 `git rev-parse --git-common-dir`，与 `wave_ops.py` 账本同源、不污染仓内工作树、不放易被清理的 `/tmp`、跨 worktree 与过夜接力共享可见；或工作区同级持久化归档目录）：
    - **原始性能基线（`baseline-perf.json`）**：固定数据集、固定构建模式（Release/生产口径）与硬件环境，记录冷启动/加载耗时、稳态与峰值内存占用、核心业务路径真实壁钟 P50/P95/P99 与吞吐量，以及可一键复现的压测命令。
    - **原始界面基线（`baseline-ui/`，仅在显式启用赛道 2B 时强制采集）**：固定窗口/视口尺寸与测试数据，抓取全部核心页面与关键交互状态的原始截图（或带时间戳接触表）；未启用 UI 赛道时默认跳过（仅用户额外要求防视觉回归截图时可选开启）。
@@ -80,4 +80,4 @@
 ## 3. 与退出阀及长跑模式的协同
 
 - **退出阀优先**：若目标项目仍处于 0→1 探索原型期、缺少真实业务功能与可复现基线，立即启用退出阀，拒绝执行极限重构，建议退回单 Agent 先做到 85% 验证方向。
-- **叠加 `Long-Run`**：预期总耗时超 1 小时或需过夜无人值守时，账本初始化用 `--mode extreme`（兼容旧 v0.3 驾驶舱时用 `--schema-version 2 --mode long-run`），在 Phase 2 / Phase 3 按**单账本单活跃租约串行切片**（20–40 分钟可恢复段、`wave_ops.py run start/heartbeat/reconcile/stop` 租约、`ledger checkpoint --run` 落盘，禁止同账本并发多次 `run start`）；涉及 UI 样板页拍板须前置完成或安全关租约转 `blocked`（`awaiting_user`）停车等用户确认。
+- **叠加 `Long-Run`**：预期总耗时超 1 小时或需过夜无人值守时，账本初始化用 `--mode extreme`（兼容旧 `schemaVersion: 2` 驾驶舱时用 `--schema-version 2 --mode long-run`），在 Phase 2 / Phase 3 按**单账本单活跃租约串行切片**（20–40 分钟可恢复段、`wave_ops.py run start/heartbeat/reconcile/stop` 租约、`ledger checkpoint` 落盘，重编译仓库租约 `≥1800s`，禁止同账本并发多次 `run start`）；涉及 UI 样板页拍板须前置完成或安全关租约转 `blocked`（`awaiting_user`）停车等用户确认。

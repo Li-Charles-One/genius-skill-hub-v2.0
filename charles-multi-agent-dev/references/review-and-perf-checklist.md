@@ -1,6 +1,6 @@
 # 主控双轨验收、七维质检、快照盲审与护栏手册
 
-本文件是 **双轨验收（轨 A 程序 + 轨 B 用户体验与双层多模态）、七维北极星质检与反假绿五点、`wave_ops.py` 确定性快照与只读盲审、四档分流、主控调优补审、递归截断及护栏一进一出** 的操作真源。派发与 Paseo v0.3 契约见 `references/wave-dispatch-playbook.md`；**涉及音视频、实时渲染、GPU 着色器或桌面 `.app` 时同步加载 `references/domain-media-perf.md`。**
+本文件是 **双轨验收（轨 A 程序 + 轨 B 用户体验与双层多模态）、七维北极星质检与反假绿五点、`wave_ops.py` 确定性快照与只读盲审、四档分流、主控调优补审、递归截断及护栏一进一出** 的操作真源。派发与 Paseo 驾驶舱（v0.5+）契约见 `references/wave-dispatch-playbook.md`；**涉及音视频、实时渲染、GPU 着色器或桌面 `.app` 时同步加载 `references/domain-media-perf.md`。**
 
 > **双轨铁律（缺一不可）**：程序检查全绿但用户体验别扭 = 不合格；用户体验顺滑但程序指标/正确性不过 = 同样不合格。（跨仓破坏性升级上游波次可将下游体验暂标为 `待跨仓联调`，在 Stage 4 兑现。）
 
@@ -80,7 +80,7 @@
   - **P1（不放过）**：可触发边界漏判、资源泄漏、反假绿五点硬缺陷、跨端/跨仓契约不一致、静默吞错、主流程体验破坏 → 必打回；
   - **P2（零牵连才带修，高耦合 Repair 禁捎带）**：局部几行、不改共享接口/状态机的小瑕疵，仅在轻度 P0/P1 修补时顺手带修；**凡单轮 Repair 涉及 `>4` 项缺陷或跨多子系统/高耦合模块，严禁顺手捎带 P2 或借机新抽共享抽象**（防止修补引入新回归）；孤立 P2 记待办、不单独返工；
   - **P3（伪 Bug / 风格洁癖）**：命名品味、无触发路径的假设担忧、不可达防御模板 → 直接扔掉。
-- **单作者修补、P0 单点复核阀与防递归截断**：单作者落地，普通波次最多 **1 轮 `B→C` 差量审**（只验原修补清单，禁重翻旧账）；若 `B→C` 仅剩局部非 P0 残余，最多再定向修 1 次由主控用确定性门禁收口。**仅当 `B→C` 仍检出确认 P0（或修补新引入的 P0/高危回归）时**，允许复用 Schema v3 审计覆写（`wave_ledger(action:"upsert-wave", deltaReviewCount:2, overrideReason:"B->C residual P0: ...")`）触发 **至多 1 次定向 `C→D` 跨家族核验**（只看这几条残余 P0，禁重翻旧账），**绝对禁止 `D→E` 递归**；若修补引发新架构问题，立即标记 `BLOCKED` 熔断会诊。
+- **单作者修补、P0 单点复核阀与防递归截断**：单作者落地，普通波次最多 **1 轮 `B→C` 差量审**（只验原修补清单，禁重翻旧账）；若 `B→C` 仅剩局部机械性/非 P0 残余或极小主控微调，直接定向修完并用确定性测试/构建门禁收口，**不为此无限滚雪球拉第 3 轮审**。**仅当 `B→C` 仍检出确认 P0（或修补新引入的 P0/高危回归）时**，允许复用 Schema v3 审计覆写（`wave_ledger(action:"upsert-wave", deltaReviewCount:2, overrideReason:"B->C residual P0: ...")`）触发 **至多 1 次定向 `C→D` 跨家族核验**（只看这几条残余 P0，禁重翻旧账），**绝对禁止 `D→E` 递归**；若修补引发新架构问题，立即标记 `BLOCKED` 熔断会诊。
 
 ---
 
@@ -97,14 +97,14 @@
 ## 6. 护栏一进一出、账本收口与交付报告
 
 - **护栏一进一出**：能写成测试、lint、架构边界检查、死代码扫描或打包防泄漏门禁的，直接固化进目标仓自动化门禁；无法脚本化的精炼写入目标仓 `AGENTS.md` / `CLAUDE.md`，**同时删掉**已升级或过时的旧条目，业务细则不回灌污染本通用 Skill。
-- **归档、盲审口径与 checkpoint**：每波原子提交后立刻 `archive_agent`，同步 `ledger emit-paseo-metadata` / `update_workspace`（或由 `paseo-wave-cockpit` 自动同步）。账本 `findings.{p0,p1}` 严格表示**当前未清硬伤**（提交与 `full-stop` 必须清零），历史拦截记录统一写入 `add-reviewer --verdict`（格式 `"1 P0, 5 P1"` 或 `"LGTM"`，避免只填模糊的 `"changes_requested"` 丢失拦截数）。每波提交前至少落盘 1 条关联当前树的真实命令验证：
+- **归档、盲审口径与 checkpoint**：每波原子提交后立刻 `archive_agent`，同步 `ledger emit-paseo-metadata` / `update_workspace`（或由 `paseo-wave-cockpit` 自动同步）。账本 `findings.{p0,p1}` 严格表示**当前未清硬伤**（提交与 `full-stop` 必须清零），历史拦截统一由 `add-reviewer` 记录（传 `p0/p1/p2` 与 `verdict`，如 `"1 P0, 5 P1"` 或 `"LGTM"`，带终态 `verdict` 时自动置 `status: "done"`，避免丢失拦截数或卡在 `running`）。每波提交前至少落盘 1 条关联当前树的真实命令验证（按耗时分流，**重型/流式测试优先 `--verified-cmd --exit-code` 补录**，`<30s` 快测用 `--run` 走缓存，且均支持 `--expected-tree <TREE_B>` 防止在漂移树上误跑验证）：
 
   ```text
-  # 短测/支持内容缓存时直接执行并落盘：
-  python3 scripts/wave_ops.py ledger checkpoint --wave-id W1 --run "<cmd>" --note "<summary>"
-  # 长构建/需实时看流式输出的验证，跑完后 1 秒补录真实退出码（禁把 null 充当已验真）：
-  python3 scripts/wave_ops.py ledger checkpoint --wave-id W1 --verified-cmd "<cmd>" --exit-code 0 --note "<summary>"
+  # 重型构建/需实时看流式输出的验证（>30s Rust/Swift/E2E 首选），跑完后 1 秒补录真实退出码（禁把 null 充当已验真）：
+  python3 scripts/wave_ops.py ledger checkpoint --wave-id W1 --expected-tree <TREE_B> --verified-cmd "<cmd>" --exit-code 0 --note "<summary>"
+  # <30s 短测直接执行并走内容缓存（自动递归扫描 Monorepo 子目录 12 类锁文件）：
+  python3 scripts/wave_ops.py ledger checkpoint --wave-id W1 --expected-tree <TREE_B> --run "<cmd>" --note "<summary>"
   ```
 
-  有插件时优先走 `wave_run_ops(action:"checkpoint", waveId, runCmd | verifiedCmd + exitCode, note)`；核对退出码、耗时、摘要、缓存命中与 `cacheKey`（需要强制重跑加 `--no-cache`）。
+  有插件时优先走 `wave_run_ops(action:"checkpoint", waveId, expectedTree, verifiedCmd + exitCode | runCmd, note)`；核对退出码、耗时、摘要、缓存命中与 `cacheKey`（需要强制重跑加 `--no-cache`）。
 - **交接报告**：严守**理性实证与对话自明铁律**，报告分支与基线、账本与回收状态、同口径性能前后原始数据、`R1..Rn` 与反假绿闭环、审查与返工轮次、护栏增删、全量门禁与真实入口体验、产物运行方式、PR 预检草稿及 `full-stop` 状态（确认未合 `main`、未推远端、未自建 PR、未改 `.agent-memory/`）。

@@ -35,15 +35,17 @@ python3 scripts/wave_ops.py ledger emit-paseo-metadata --repo <repo>
 
 ### 验证检查点与长跑租约
 ```text
-python3 scripts/wave_ops.py ledger checkpoint --repo <repo> --wave-id W1 --run "<cmd>" [--timeout-sec 600] [--no-cache] --note "<summary>"
-python3 scripts/wave_ops.py ledger checkpoint --repo <repo> --wave-id W1 --verified-cmd "<cmd>" --exit-code 0 --note "<summary>"
+python3 scripts/wave_ops.py ledger add-reviewer --repo <repo> --wave-id W1 --agent-id <rev-id> --model <p/m> [--p0 0 --p1 0 --p2 0] --verdict "LGTM"
+python3 scripts/wave_ops.py ledger checkpoint --repo <repo> --wave-id W1 [--expected-tree <TREE_B>] --run "<cmd>" [--timeout-sec 600] [--no-cache] --note "<summary>"
+python3 scripts/wave_ops.py ledger checkpoint --repo <repo> --wave-id W1 [--expected-tree <TREE_B>] --verified-cmd "<cmd>" --exit-code 0 --note "<summary>"
 python3 scripts/wave_ops.py run start --repo <repo> --wave-id W1 --agent-id <agent-id> [--workspace-id <wks-id>] --timeout-sec 1800 [--force]
-python3 scripts/wave_ops.py run heartbeat --repo <repo> --run-id <id>
+python3 scripts/wave_ops.py run heartbeat --repo <repo> --run-id <id> [--extend-sec 300]
 python3 scripts/wave_ops.py run reconcile --repo <repo> --run-id <id> [--expected-tree <sha>]
 python3 scripts/wave_ops.py run stop --repo <repo> --run-id <id> --state completed|stopped|failed|timed_out
 ```
-- `checkpoint --run` 在独立进程组中执行并支持 `--timeout-sec`（默认 600s，严拒 `<=0`，超时 `os.killpg` 清理整棵进程树返回 `124`），按 `(tree, cmd, 12类锁文件)` 缓存成功结果，失败清旧缓存；长耗时流式验证完成后可用 `--verified-cmd "<cmd>" --exit-code <N>` 补录真实退出码（禁与 `--run` 混用）。
-- `run start` 必填 `--agent-id`（跨 worktree 必填 `--workspace-id`）；`reconcile` 遇超时或树漂移返回退出码 `2` 并把波次置为 `blocked`；`run stop` 对同终态重复停机幂等成功，冲突终态明确报错；旧运行按 `runId` 去重写入 `runHistory`。
+- `add-reviewer` 支持 `--p0/--p1/--p2` 留痕；未显式传 `--status` 且带有终态 `--verdict`（非 `pending`）时自动置为 `done`。
+- `checkpoint` 支持 `--expected-tree` 在执行/落盘前校验工作树零漂移（漂移返回退出码 `2` 且不误跑命令）；`--run` 在独立进程组中执行并支持 `--timeout-sec`（默认 600s，严拒 `<=0`，超时 `os.killpg` 清理整棵进程树返回 `124`），按 `(tree, cmd, 12类锁文件含 Monorepo 子目录)` 缓存成功结果，失败清旧缓存；重型/流式验证完成后可用 `--verified-cmd "<cmd>" --exit-code <N>` 补录真实退出码（禁与 `--run` 混用）。
+- `run start` 必填 `--agent-id`（跨 worktree 必填 `--workspace-id`，重编译仓建议 `≥1800s`）；`run heartbeat --extend-sec N` 支持活跃进展单次延长租约；`reconcile` 遇超时或树漂移返回退出码 `2` 并把波次置为 `blocked`；`run stop` 对同终态重复停机幂等成功，冲突终态明确报错（含 `runId` 与当前态）；旧运行按 `runId` 去重写入 `runHistory`。
 
 ## 3. 快照、脏包、盲审导出与自测
 
@@ -56,4 +58,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 含 27 项故障注入与清单校验，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、`checkpoint --verified-cmd --exit-code`、12 类锁文件失效、幂等 `run stop`、`repairing` 租约状态保留与完成自动收口盲审者、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批及 `evals.json` 结构完整性。
+- `selftest` 含 30 项故障注入与清单校验，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、`checkpoint --expected-tree` 与 `--verified-cmd --exit-code`、12 类锁文件（含 Monorepo 子目录）失效、`add-reviewer` 自动 `done` 与 `p0/p1/p2` 留痕、合法状态报错枚举、幂等 `run stop`、`run heartbeat --extend-sec` 活跃宽限、`repairing` 租约状态保留与完成自动收口盲审者、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批及 `evals.json` 结构完整性。
