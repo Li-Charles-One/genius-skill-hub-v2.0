@@ -14,13 +14,10 @@ import io
 import json
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
 import sys
-import tarfile
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -63,6 +60,7 @@ ALLOWED_APPROVAL_SCOPES = ("full-stop", "wave", "override")
 MAX_REPAIR_ROUNDS = 2
 MAX_DELTA_REVIEWS = 1
 POLICY_VIOLATION_EXIT = 4
+RO_SNAPSHOT_SENTINEL = ".wave-cockpit-ro-snapshot"
 _KNOWN_LEDGER_TOP_LEVEL_KEYS = frozenset({
     "schemaVersion",
     "ownerWorkspaceId",
@@ -165,32 +163,127 @@ def parse_porcelain(repo: Path) -> dict[str, list[str]]:
     }
 
 
-def compute_snapshot(repo: Path) -> dict[str, Any]:
-    head_res = run_git(repo, ["rev-parse", "--verify", "HEAD"], check=False)
-    head = head_res.stdout.strip() if head_res.returncode == 0 else None
-    branch_res = run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-    branch = branch_res.stdout.strip() if branch_res.returncode == 0 else None
-
-    staged_tree_res = run_git(repo, ["write-tree"], check=False)
-    staged_tree = staged_tree_res.stdout.strip() if staged_tree_res.returncode == 0 else None
-
-    real_index = git_index_path(repo)
-    fd, tmp_name = tempfile.mkstemp(prefix="wave_ops_idx_")
-    os.close(fd)
-    tmp_index = Path(tmp_name)
-    try:
-        if real_index.exists():
-            shutil.copy2(real_index, tmp_index)
+def parse_porcelain_v2(repo: Path) -> dict[str, Any]:
+    """Parse Git's byte-oriented porcelain v2 status without lossy path handling."""
+    res = run_git(
+        repo,
+        ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z"],
+        text=False,
+    )
+    staged: list[str] = []
+    unstaged: list[str] = []
+    untracked: list[str] = []
+    head: str | None = None
+    branch: str | None = None
+    entries = res.stdout.split(b"\0")
+    i = 0
+    while i < len(entries):
+        raw = entries[i]
+        i += 1
+        if not raw:
+            continue
+        if raw.startswith(b"# branch.oid "):
+            value = raw[len(b"# branch.oid "):].decode("utf-8", errors="replace")
+            head = None if value == "(initial)" else value
+            continue
+        if raw.startswith(b"# branch.head "):
+            value = raw[len(b"# branch.head "):].decode("utf-8", errors="replace")
+            branch = "HEAD" if value == "(detached)" else value
+            continue
+        if raw.startswith(b"1 "):
+            parts = raw.split(b" ", 8)
+            if len(parts) < 9:
+                continue
+            xy = parts[1]
+            path = parts[8].decode("utf-8", errors="replace")
+        elif raw.startswith(b"2 "):
+            parts = raw.split(b" ", 9)
+            if len(parts) < 10:
+                continue
+            xy = parts[1]
+            path = parts[9].decode("utf-8", errors="replace")
+            if i < len(entries):
+                i += 1  # Skip the NUL-delimited original path.
+        elif raw.startswith(b"u "):
+            parts = raw.split(b" ", 10)
+            if len(parts) < 11:
+                continue
+            xy = parts[1]
+            path = parts[10].decode("utf-8", errors="replace")
+        elif raw.startswith(b"? "):
+            untracked.append(raw[2:].decode("utf-8", errors="replace"))
+            continue
+        elif raw.startswith(b"! "):
+            continue
         else:
-            tmp_index.unlink(missing_ok=True)
-        idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
-        run_git(repo, ["add", "-A"], env=idx_env)
-        tree = run_git(repo, ["write-tree"], env=idx_env).stdout.strip()
-    finally:
-        tmp_index.unlink(missing_ok=True)
+            continue
+        if len(xy) >= 1 and xy[0] != ord("."):
+            staged.append(path)
+        if len(xy) >= 2 and xy[1] != ord("."):
+            unstaged.append(path)
+    return {
+        "head": head,
+        "branch": branch,
+        "files": {
+            "staged": sorted(set(staged)),
+            "unstaged": sorted(set(unstaged)),
+            "untracked": sorted(set(untracked)),
+        },
+    }
 
-    files = parse_porcelain(repo)
-    dirty = bool(files["staged"] or files["unstaged"] or files["untracked"])
+
+def compute_snapshot(repo: Path) -> dict[str, Any]:
+    import shutil
+    import tempfile
+
+    status = parse_porcelain_v2(repo)
+    head = status["head"]
+    # Match the legacy rev-parse behavior for an unborn named branch, which
+    # returns no branch value even though porcelain v2 reports its name.
+    branch = status["branch"] if head is not None or status["branch"] == "HEAD" else None
+    files = status["files"]
+    staged = files["staged"]
+    unstaged = files["unstaged"]
+    untracked = files["untracked"]
+
+    def write_tree(env: dict[str, str] | None = None) -> str | None:
+        result = run_git(repo, ["write-tree"], env=env, check=False)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    if not staged and not unstaged and not untracked:
+        if head is not None:
+            tree_res = run_git(repo, ["rev-parse", "--verify", "HEAD^{tree}"], check=False)
+            tree = tree_res.stdout.strip() if tree_res.returncode == 0 else None
+            staged_tree = tree
+        else:
+            tree = write_tree()
+            staged_tree = tree
+    elif staged and not unstaged and not untracked:
+        staged_tree = write_tree()
+        tree = staged_tree
+    else:
+        if not staged and head is not None:
+            staged_res = run_git(repo, ["rev-parse", "--verify", "HEAD^{tree}"], check=False)
+            staged_tree = staged_res.stdout.strip() if staged_res.returncode == 0 else None
+        else:
+            staged_tree = write_tree()
+
+        real_index = git_index_path(repo)
+        fd, tmp_name = tempfile.mkstemp(prefix="wave_ops_idx_")
+        os.close(fd)
+        tmp_index = Path(tmp_name)
+        try:
+            if real_index.exists():
+                shutil.copy2(real_index, tmp_index)
+            else:
+                tmp_index.unlink(missing_ok=True)
+            idx_env = {"GIT_INDEX_FILE": str(tmp_index)}
+            run_git(repo, ["add", "-A"], env=idx_env)
+            tree = write_tree(idx_env)
+        finally:
+            tmp_index.unlink(missing_ok=True)
+
+    dirty = bool(staged or unstaged or untracked)
     return {
         "ok": True,
         "repo": str(repo),
@@ -246,6 +339,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _rmtree_force(target: Path) -> None:
+    import shutil
+
     def _on_exc(func: Any, path: str, _exc: Any) -> None:
         try:
             if not os.path.islink(path):
@@ -274,6 +369,8 @@ def _make_readonly(root: Path) -> None:
 
 
 def _safe_extract_tar(tar_bytes: bytes, target_dir: Path) -> None:
+    import tarfile
+
     target_resolved = target_dir.resolve()
     with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
         for member in tf.getmembers():
@@ -293,6 +390,14 @@ def _safe_extract_tar(tar_bytes: bytes, target_dir: Path) -> None:
         if sys.version_info >= (3, 12):
             extract_kwargs["filter"] = "data"
         tf.extractall(target_resolved, **extract_kwargs)
+    for dirpath, dirnames, filenames in os.walk(target_resolved, followlinks=False):
+        for name in (*dirnames, *filenames):
+            link_path = Path(dirpath) / name
+            if not link_path.is_symlink():
+                continue
+            link_target = link_path.resolve()
+            if link_target != target_resolved and target_resolved not in link_target.parents:
+                raise ValueError(f"Unsafe archive chained symlink target: {link_path} -> {link_target}")
 
 
 def cmd_export_review(args: argparse.Namespace) -> int:
@@ -362,13 +467,57 @@ def cmd_export_review(args: argparse.Namespace) -> int:
 
     readonly_dir = None
     if args.readonly_snapshot:
-        target = Path(args.readonly_snapshot).resolve()
+        import tempfile
+
+        requested_target = Path(args.readonly_snapshot)
+        if requested_target.is_symlink():
+            raise ValueError(f"Refusing readonly snapshot symlink path {requested_target}")
+        target = requested_target.resolve()
+        repo_resolved = repo.resolve()
+        if (
+            target == repo_resolved
+            or target in repo_resolved.parents
+            or repo_resolved in target.parents
+            or target == Path(target.anchor)
+            or target == Path.home().resolve()
+        ):
+            raise ValueError(f"Refusing unsafe readonly snapshot path {target}")
         if target.exists():
-            _rmtree_force(target)
-        target.mkdir(parents=True, exist_ok=True)
-        tar_res = run_git(repo, ["archive", "--format=tar", to_tree], text=False)
-        _safe_extract_tar(tar_res.stdout, target)
-        _make_readonly(target)
+            sentinel = target / RO_SNAPSHOT_SENTINEL
+            if not target.is_dir() or not (
+                (sentinel.is_file() and not sentinel.is_symlink()) or not any(target.iterdir())
+            ):
+                raise ValueError(f"Refusing to overwrite non-snapshot path {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging: Path | None = None
+        try:
+            staging = Path(tempfile.mkdtemp(prefix=".wave-ro-staging-", dir=str(target.parent)))
+            tar_res = run_git(repo, ["archive", "--format=tar", to_tree], text=False)
+            _safe_extract_tar(tar_res.stdout, staging)
+            sentinel_path = staging / RO_SNAPSHOT_SENTINEL
+            if sentinel_path.is_symlink() or sentinel_path.exists():
+                raise ValueError(f"Refusing to overwrite archive sentinel {sentinel_path}")
+            marker_payload = json.dumps(
+                {"repo": str(repo_resolved), "tree": to_tree, "createdAt": utc_now()}, ensure_ascii=False
+            ) + "\n"
+            try:
+                marker_fd = os.open(
+                    str(sentinel_path),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o644,
+                )
+                with os.fdopen(marker_fd, "w", encoding="utf-8") as marker_file:
+                    marker_file.write(marker_payload)
+            except OSError as exc:
+                raise ValueError(f"Refusing to overwrite archive sentinel {sentinel_path}") from exc
+            _make_readonly(staging)
+            if target.exists():
+                _rmtree_force(target)
+            os.replace(staging, target)
+            staging = None
+        finally:
+            if staging is not None and staging.exists():
+                _rmtree_force(staging)
         readonly_dir = str(target)
 
     meta = {
@@ -567,6 +716,21 @@ def _default_health() -> dict[str, Any]:
 
 def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize defaults in-place while preserving schemaVersion and all unknown fields."""
+    if not isinstance(data, dict):
+        raise ValueError("Corrupt ledger: root JSON value must be an object")
+    list_fields = ("waves", "checkpoints", "runHistory", "approvals", "auditLog")
+    for field in list_fields:
+        if field in data and data[field] is not None and not isinstance(data[field], list):
+            raise ValueError(f"Corrupt ledger: {field} must be a list")
+    for field in ("orchestrator", "health", "activeRun", "extreme", "uiApproval"):
+        if field in data and data[field] is not None and not isinstance(data[field], dict):
+            raise ValueError(f"Corrupt ledger: {field} must be an object")
+    if data.get("ownerWorkspaceId") is not None and not isinstance(data.get("ownerWorkspaceId"), str):
+        raise ValueError("Corrupt ledger: ownerWorkspaceId must be a string")
+    if data.get("waves") is not None:
+        for index, wave in enumerate(data["waves"]):
+            if not isinstance(wave, dict):
+                raise ValueError(f"Corrupt ledger: waves[{index}] must be an object")
     raw_version = data.get("schemaVersion")
     if raw_version is None:
         has_v2_keys = any(k in data for k in ("ownerWorkspaceId", "activeRun", "runHistory", "health"))
@@ -580,10 +744,18 @@ def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
     data.setdefault("revision", 0)
     data.setdefault("activeRun", None)
     data.setdefault("runHistory", [])
+    if data.get("runHistory") is None:
+        data["runHistory"] = []
+    if data.get("orchestrator") is None:
+        data["orchestrator"] = {}
+    if data.get("health") is None:
+        data["health"] = {}
     health = data.setdefault("health", {})
     if isinstance(health, dict):
         for key, value in _default_health().items():
             health.setdefault(key, value)
+    if data.get("waves") is None:
+        data["waves"] = []
     for wave in data.setdefault("waves", []):
         if isinstance(wave, dict):
             wave.setdefault("lastVerifiedTree", None)
@@ -591,10 +763,16 @@ def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
             wave.setdefault("lastVerifiedExitCode", None)
             wave.setdefault("pushed", None)
             wave.setdefault("deadlineAt", None)
+    if data.get("checkpoints") is None:
+        data["checkpoints"] = []
     data.setdefault("checkpoints", [])
     if version >= 3:
         data.setdefault("extreme", None)
         data.setdefault("uiApproval", None)
+        if data.get("approvals") is None:
+            data["approvals"] = []
+        if data.get("auditLog") is None:
+            data["auditLog"] = []
         data.setdefault("approvals", [])
         data.setdefault("auditLog", [])
     return data
@@ -654,6 +832,9 @@ def _collect_wave_policy_violations(
     p1: int,
     repair_count: int = 0,
     delta_review_count: int = 0,
+    last_verified_exit_code: Any = None,
+    snapshot_tree_b: str | None = None,
+    last_verified_tree: str | None = None,
     check_completion_gate: bool = False,
 ) -> list[str]:
     violations: list[str] = []
@@ -673,6 +854,14 @@ def _collect_wave_policy_violations(
         if p0 > 0 or p1 > 0:
             violations.append(
                 f"cannot mark wave '{wave_id}' as '{status}' with unresolved P0/P1 findings (p0={p0}, p1={p1})"
+            )
+        if last_verified_exit_code is not None and last_verified_exit_code != 0:
+            violations.append(
+                f"cannot mark wave '{wave_id}' as '{status}' with failed verification exit code ({last_verified_exit_code})"
+            )
+        if snapshot_tree_b and last_verified_tree and snapshot_tree_b != last_verified_tree:
+            violations.append(
+                f"cannot mark wave '{wave_id}' as '{status}' because snapshotTreeB does not match lastVerifiedTree"
             )
     return violations
 
@@ -707,6 +896,17 @@ def _collect_ledger_completion_violations(data: dict[str, Any], target_status: s
             violations.append(
                 f"cannot mark ledger as '{target_status}' while wave '{wave_id}' has unresolved P0/P1 findings (p0={p0}, p1={p1})"
             )
+        last_verified_exit_code = wave.get("lastVerifiedExitCode")
+        if last_verified_exit_code is not None and last_verified_exit_code != 0:
+            violations.append(
+                f"cannot mark ledger as '{target_status}' while wave '{wave_id}' verification exit code is {last_verified_exit_code}"
+            )
+        snapshot_tree_b = wave.get("snapshotTreeB")
+        last_verified_tree = wave.get("lastVerifiedTree")
+        if snapshot_tree_b and last_verified_tree and snapshot_tree_b != last_verified_tree:
+            violations.append(
+                f"cannot mark ledger as '{target_status}' while wave '{wave_id}' snapshotTreeB differs from lastVerifiedTree"
+            )
     return violations
 
 
@@ -727,6 +927,9 @@ def _collect_migration_v3_violations(data: dict[str, Any]) -> list[str]:
                 p1=int(findings.get("p1", 0) or 0),
                 repair_count=int(wave.get("repairCount", 0) or 0),
                 delta_review_count=int(wave.get("deltaReviewCount", 0) or 0),
+                last_verified_exit_code=wave.get("lastVerifiedExitCode"),
+                snapshot_tree_b=wave.get("snapshotTreeB"),
+                last_verified_tree=wave.get("lastVerifiedTree"),
                 check_completion_gate=(wave_status in {"committed", "done"}),
             )
         )
@@ -852,6 +1055,8 @@ def _verify_cache_path(repo: Path) -> Path:
 
 
 def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name: str | None = None
     try:
@@ -876,6 +1081,30 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
                 os.unlink(tmp_name)
             except FileNotFoundError:
                 pass
+
+
+def _update_verification_cache(repo: Path, cache_key: str, result: dict[str, Any] | None) -> None:
+    cache_path = _verify_cache_path(repo)
+    with _ledger_lock(cache_path):
+        cache: dict[str, Any] = {}
+        if cache_path.exists():
+            try:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cache = loaded
+            except (OSError, json.JSONDecodeError):
+                cache = {}
+        entries = cache.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+            cache["entries"] = entries
+        if result is None:
+            entries.pop(cache_key, None)
+            if not cache_path.exists():
+                return
+        else:
+            entries[cache_key] = result
+        _write_json_atomic(cache_path, cache)
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
@@ -919,6 +1148,7 @@ def _run_verification(
     tree: str,
     no_cache: bool,
     timeout_sec: int = 600,
+    defer_cache_write: bool = False,
 ) -> dict[str, Any]:
     if timeout_sec is None:
         timeout_sec = 600
@@ -988,27 +1218,10 @@ def _run_verification(
         **({"timedOut": True} if timed_out else {}),
     }
     if returncode == 0:
-        with _ledger_lock(cache_path):
-            cache = {}
-            if cache_path.exists():
-                try:
-                    cache = json.loads(cache_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    cache = {}
-            cache.setdefault("entries", {})[key] = result
-            _write_json_atomic(cache_path, cache)
+        if not defer_cache_write:
+            _update_verification_cache(repo, key, result)
     else:
-        with _ledger_lock(cache_path):
-            cache = {}
-            if cache_path.exists():
-                try:
-                    cache = json.loads(cache_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    cache = {}
-            entries = cache.setdefault("entries", {})
-            if key in entries:
-                del entries[key]
-                _write_json_atomic(cache_path, cache)
+        _update_verification_cache(repo, key, None)
     return result
 
 
@@ -1151,6 +1364,41 @@ def _clear_terminal_active_run(data: dict[str, Any], *, wave_id: str | None = No
     _archive_run(data, active)
     data["activeRun"] = None
     return True
+
+
+def _reduce_ledger_status(data: dict[str, Any]) -> None:
+    """Reduce wave statuses to one deterministic ledger status in priority order."""
+    if data.get("status") == "full-stop":
+        return
+    statuses = {
+        str(wave.get("status", "pending")).lower()
+        for wave in data.get("waves", [])
+        if isinstance(wave, dict)
+    }
+    if not statuses:
+        return
+    if statuses & {"blocked", "failed", "error", "timed_out"}:
+        data["status"] = "blocked"
+    elif "repairing" in statuses:
+        data["status"] = "repairing"
+    elif "reviewing" in statuses:
+        data["status"] = "reviewing"
+    elif statuses & {"executing", "running"}:
+        data["status"] = "executing"
+    elif "awaiting_user" in statuses:
+        data["status"] = "awaiting_user"
+    elif "slice_reached" in statuses:
+        data["status"] = "slice_reached"
+    elif "scouting" in statuses:
+        data["status"] = "scouting"
+    elif statuses <= {"committed", "done"}:
+        target = "done" if statuses == {"done"} else "committed"
+        if int(data.get("schemaVersion", 2)) >= 3 and _collect_ledger_completion_violations(data, target):
+            data["status"] = "awaiting_user"
+        else:
+            data["status"] = target
+    else:
+        data["status"] = "pending"
 
 
 def cmd_ledger(args: argparse.Namespace) -> int:
@@ -1314,6 +1562,10 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             return 2
         verified_cmd = run_cmd or args.verified_cmd
         result: dict[str, Any] | None = None
+        post_snap: dict[str, Any] | None = None
+        tree_changed_during_run = False
+        post_run_drift = False
+        post_run_drift_files: list[str] = []
         if run_cmd:
             result = _run_verification(
                 target_repo,
@@ -1321,18 +1573,40 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 snap["tree"],
                 getattr(args, "no_cache", False),
                 timeout_sec=getattr(args, "timeout_sec", 600),
+                defer_cache_write=True,
             )
         effective_exit_code: int | None = (
             int(result["exitCode"])
             if result is not None
             else (int(explicit_exit_code) if explicit_exit_code is not None else None)
         )
+        if run_cmd:
+            post_snap = compute_snapshot(target_repo)
+            tree_changed_during_run = post_snap["tree"] != snap["tree"]
+            post_run_drift = (
+                expected_tree is not None
+                and effective_exit_code == 0
+                and post_snap["tree"] != expected_tree
+            )
+            if post_run_drift:
+                diff_res = run_git(target_repo, ["diff", "--name-status", expected_tree, post_snap["tree"]], check=False)
+                if diff_res.returncode == 0:
+                    post_run_drift_files = [line for line in diff_res.stdout.splitlines() if line.strip()]
+                effective_exit_code = 2
+            if result is not None:
+                if effective_exit_code == 0 and not tree_changed_during_run and not result.get("cached"):
+                    _update_verification_cache(target_repo, result["cacheKey"], result)
+                elif effective_exit_code != 0 or tree_changed_during_run:
+                    _update_verification_cache(target_repo, result["cacheKey"], None)
         cp: dict[str, Any] = {
             "at": utc_now(), "waveId": args.wave_id, "tree": snap["tree"], "head": snap["head"],
             "dirty": snap["dirty"], "verifiedCmd": verified_cmd, "note": args.note,
         }
+        if post_snap is not None:
+            cp["postTree"] = post_snap["tree"]
+            cp["treeChangedDuringRun"] = tree_changed_during_run
         if result is not None:
-            cp.update({"exitCode": result["exitCode"], "durationMs": result["durationMs"], "summary": result["summary"], "cached": result["cached"], "cacheKey": result["cacheKey"]})
+            cp.update({"exitCode": effective_exit_code, "durationMs": result["durationMs"], "summary": result["summary"], "cached": result["cached"], "cacheKey": result["cacheKey"]})
         elif effective_exit_code is not None:
             cp["exitCode"] = effective_exit_code
         with _ledger_lock(ledger_path):
@@ -1340,12 +1614,26 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             data.setdefault("checkpoints", []).append(cp)
             wave = _find_wave(data, args.wave_id)
             if verified_cmd is not None:
-                wave["lastVerifiedTree"] = snap["tree"]
+                if post_snap is None:
+                    verified_tree = snap["tree"]
+                elif tree_changed_during_run and effective_exit_code == 0:
+                    verified_tree = snap["tree"]
+                else:
+                    verified_tree = post_snap["tree"]
+                wave["lastVerifiedTree"] = verified_tree
                 wave["lastVerifiedCmd"] = verified_cmd
                 wave["lastVerifiedExitCode"] = effective_exit_code
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
-        print(json.dumps({"ok": effective_exit_code is None or effective_exit_code == 0, "checkpoint": cp}, ensure_ascii=False, indent=2))
+        output: dict[str, Any] = {"ok": effective_exit_code is None or effective_exit_code == 0, "checkpoint": cp}
+        if post_run_drift:
+            output.update({
+                "reason": "post_run_tree_drift",
+                "expectedTree": expected_tree,
+                "postTree": post_snap["tree"] if post_snap is not None else None,
+                "driftFiles": post_run_drift_files,
+            })
+        print(json.dumps(output, ensure_ascii=False, indent=2))
         if effective_exit_code is not None and effective_exit_code != 0:
             return int(effective_exit_code)
         return 0
@@ -1590,6 +1878,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             pushed = _parse_bool(getattr(args, "pushed", None))
             waves: list[dict[str, Any]] = data.setdefault("waves", [])
             existing_wave = next((w for w in waves if w.get("id") == args.wave_id), None)
+            prev_status = str((existing_wave or {}).get("status", "pending")).lower()
 
             # Schema v3 mechanical hard checks (enforced BEFORE mutating the wave; audited override required).
             override_violations: list[str] = []
@@ -1600,21 +1889,31 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 next_verified = sv if sv is not None else _is_verified_bool((existing_wave or {}).get("snapshotVerified"))
                 next_p0 = args.p0 if args.p0 is not None else int(cur_findings.get("p0", 0))
                 next_p1 = args.p1 if args.p1 is not None else int(cur_findings.get("p1", 0))
+                next_snapshot_tree = (
+                    args.snapshot_tree
+                    if args.snapshot_tree is not None
+                    else (existing_wave or {}).get("snapshotTreeB")
+                )
                 touches_completion_gate = (
                     args.status in {"committed", "done"}
                     or (
                         next_status in {"committed", "done"}
-                        and any(v is not None for v in (sv, args.p0, args.p1))
+                        and any(v is not None for v in (sv, args.snapshot_tree, args.p0, args.p1))
                     )
                 )
+                next_repair = args.repair_count if args.repair_count is not None else int((existing_wave or {}).get("repairCount", 0) or 0)
+                next_delta = args.delta_review_count if args.delta_review_count is not None else int((existing_wave or {}).get("deltaReviewCount", 0) or 0)
                 override_violations = _collect_wave_policy_violations(
                     args.wave_id,
                     status=next_status,
                     snapshot_verified=next_verified,
                     p0=next_p0,
                     p1=next_p1,
-                    repair_count=args.repair_count if args.repair_count is not None else 0,
-                    delta_review_count=args.delta_review_count if args.delta_review_count is not None else 0,
+                    repair_count=next_repair if args.repair_count is not None or touches_completion_gate else 0,
+                    delta_review_count=next_delta if args.delta_review_count is not None or touches_completion_gate else 0,
+                    last_verified_exit_code=(existing_wave or {}).get("lastVerifiedExitCode"),
+                    snapshot_tree_b=next_snapshot_tree,
+                    last_verified_tree=(existing_wave or {}).get("lastVerifiedTree"),
                     check_completion_gate=touches_completion_gate,
                 )
                 if override_violations:
@@ -1661,6 +1960,8 @@ def cmd_ledger(args: argparse.Namespace) -> int:
             now_ts = utc_now()
             wave["updatedAt"] = now_ts
             if args.status in {"committed", "done"}:
+                if args.next_action is None and prev_status not in {"committed", "done"}:
+                    wave["nextAction"] = None
                 for rev in wave.get("reviewers", []):
                     if isinstance(rev, dict) and str(rev.get("status", "")).lower() in {"running", "reviewing"}:
                         rev["status"] = "done"
@@ -1688,6 +1989,8 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                     scope="override",
                     violations=override_violations,
                 )
+            if args.status is not None:
+                _reduce_ledger_status(data)
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
             out_payload: dict[str, Any] = {"ok": True, "wave": wave}
@@ -1719,6 +2022,9 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 reviewers.append(entry)
             elif args.model:
                 entry["model"] = args.model
+            reviewer_round = getattr(args, "round", None)
+            if reviewer_round is not None:
+                entry["round"] = reviewer_round
 
             findings_obj: dict[str, int] | None = None
             if has_findings_update:
@@ -1753,9 +2059,30 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 entry["status"] = "running"
 
             entry["updatedAt"] = utc_now()
+            completed_reviewers = [
+                reviewer
+                for reviewer in reviewers
+                if str(reviewer.get("status", "")).lower() in {"done", "completed"}
+            ]
+            delta_reviewers = [
+                reviewer
+                for reviewer in reviewers
+                if reviewer.get("round") == "delta"
+            ]
+            review_base = 2 if str(wave.get("reviewTier", "single")).lower() == "dual" else 1
+            delta_review_count = int(wave.get("deltaReviewCount", 0) or 0)
+            warning = None
+            if len(delta_reviewers) > delta_review_count or len(completed_reviewers) > review_base + delta_review_count:
+                warning = (
+                    f"Completed reviewers ({len(completed_reviewers)}) exceed the configured review budget. "
+                    "Update deltaReviewCount explicitly before relying on Schema v3 completion gates."
+                )
             _set_health(data)
             _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "waveId": args.wave_id, "reviewer": entry}, ensure_ascii=False, indent=2))
+            out_reviewer: dict[str, Any] = {"ok": True, "waveId": args.wave_id, "reviewer": entry}
+            if warning is not None:
+                out_reviewer["warning"] = warning
+            print(json.dumps(out_reviewer, ensure_ascii=False, indent=2))
             return 0
 
         raise ValueError(f"Unknown ledger action: {args.ledger_action}")
@@ -1848,6 +2175,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 wave["status"] = "executing"
             if args.next_action is not None:
                 wave["nextAction"] = args.next_action
+            _reduce_ledger_status(data)
             _set_health(data, heartbeat=True)
             _save_ledger_unlocked(ledger_path, data)
             print(json.dumps({"ok": True, "activeRun": run}, ensure_ascii=False, indent=2))
@@ -1893,6 +2221,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 wave["status"] = "blocked"
             elif args.state == "slice_reached" and wave.get("status") not in {"committed", "done"}:
                 wave["status"] = "slice_reached"
+            _reduce_ledger_status(data)
             _set_health(data, heartbeat=True)
             _save_ledger_unlocked(ledger_path, data)
             print(json.dumps({"ok": True, "idempotent": False, "activeRun": active}, ensure_ascii=False, indent=2))
@@ -1933,6 +2262,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 active["lastHeartbeatAt"] = utc_now()
                 if args.note is not None:
                     wave["nextAction"] = args.note
+            if expired:
+                _reduce_ledger_status(data)
             _set_health(data, heartbeat=not expired)
             _save_ledger_unlocked(ledger_path, data)
             print(json.dumps({"ok": True, "expired": expired, "activeRun": active}, ensure_ascii=False, indent=2))
@@ -1961,6 +2292,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 _archive_run(data, active)
             changed = expired or drift
             if changed:
+                _reduce_ledger_status(data)
                 _set_health(data, heartbeat=False)
                 _save_ledger_unlocked(ledger_path, data)
             payload = {
@@ -1975,6 +2307,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_selftest(_args: argparse.Namespace) -> int:
     """Fault-injection verification in an isolated temporary Git repository."""
+    import tempfile
+
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="wave_ops_selftest_") as td:
         root = Path(td)
@@ -3229,6 +3563,428 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert after_await["activeRun"] is None
         results.append({"test": "dual_policy_and_non_blocking_states", "passed": True})
 
+        # 32. Porcelain v2 snapshots remain byte-for-byte equivalent to the v1/temp-index reference.
+        def reference_snapshot(test_repo: Path) -> dict[str, Any]:
+            ref_head = run_git(test_repo, ["rev-parse", "--verify", "HEAD"], check=False)
+            ref_branch = run_git(test_repo, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+            ref_head_value = ref_head.stdout.strip() if ref_head.returncode == 0 else None
+            ref_branch_value = ref_branch.stdout.strip() if ref_branch.returncode == 0 else None
+            ref_staged_res = run_git(test_repo, ["write-tree"], check=False)
+            ref_staged_tree = ref_staged_res.stdout.strip() if ref_staged_res.returncode == 0 else None
+            ref_real_index = git_index_path(test_repo)
+            ref_fd, ref_tmp_name = tempfile.mkstemp(prefix="wave_ops_ref_idx_")
+            os.close(ref_fd)
+            ref_tmp_index = Path(ref_tmp_name)
+            try:
+                if ref_real_index.exists():
+                    import shutil as _ref_shutil
+                    _ref_shutil.copy2(ref_real_index, ref_tmp_index)
+                else:
+                    ref_tmp_index.unlink(missing_ok=True)
+                ref_env = {"GIT_INDEX_FILE": str(ref_tmp_index)}
+                run_git(test_repo, ["add", "-A"], env=ref_env)
+                ref_tree_res = run_git(test_repo, ["write-tree"], env=ref_env, check=False)
+                ref_tree = ref_tree_res.stdout.strip() if ref_tree_res.returncode == 0 else None
+            finally:
+                ref_tmp_index.unlink(missing_ok=True)
+            ref_files = parse_porcelain(test_repo)
+            return {
+                "tree": ref_tree,
+                "stagedTree": ref_staged_tree,
+                "dirty": bool(ref_files["staged"] or ref_files["unstaged"] or ref_files["untracked"]),
+                "branch": ref_branch_value,
+                "head": ref_head_value,
+                "files": ref_files,
+            }
+
+        diff_repo = root / "porcelain-v2-diff"
+        diff_repo.mkdir()
+        run_git(diff_repo, ["init", "-b", "main"])
+        run_git(diff_repo, ["config", "user.email", "selftest@example.invalid"])
+        run_git(diff_repo, ["config", "user.name", "Selftest"])
+        (diff_repo / "base.txt").write_text("base\n", encoding="utf-8")
+        run_git(diff_repo, ["add", "base.txt"])
+        run_git(diff_repo, ["commit", "-m", "base"])
+        def assert_snapshot_equivalent() -> None:
+            actual = compute_snapshot(diff_repo)
+            expected = reference_snapshot(diff_repo)
+            assert {key: actual[key] for key in expected} == expected, (actual, expected)
+
+        assert_snapshot_equivalent()  # clean
+        (diff_repo / "staged.txt").write_text("staged\n", encoding="utf-8")
+        run_git(diff_repo, ["add", "staged.txt"])
+        assert_snapshot_equivalent()  # staged only
+        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        (diff_repo / "base.txt").write_text("worktree\n", encoding="utf-8")
+        assert_snapshot_equivalent()  # worktree only
+        (diff_repo / "未跟踪 文件.txt").write_text("untracked\n", encoding="utf-8")
+        assert_snapshot_equivalent()  # untracked and UTF-8/space path
+        run_git(diff_repo, ["clean", "-fd"])
+        run_git(diff_repo, ["mv", "base.txt", "renamed file.txt"])
+        assert_snapshot_equivalent()  # rename
+        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["rm", "base.txt"])
+        assert_snapshot_equivalent()  # deletion
+        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        (diff_repo / "base.txt").unlink()
+        assert_snapshot_equivalent()  # unstaged deletion
+        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["checkout", "-b", "conflict"])
+        (diff_repo / "base.txt").write_text("conflict branch\n", encoding="utf-8")
+        run_git(diff_repo, ["commit", "-am", "conflict branch"])
+        run_git(diff_repo, ["checkout", "main"])
+        (diff_repo / "base.txt").write_text("main branch\n", encoding="utf-8")
+        run_git(diff_repo, ["commit", "-am", "main branch"])
+        run_git(diff_repo, ["merge", "conflict"], check=False)
+        assert_snapshot_equivalent()  # unmerged entry
+        unborn_repo = root / "porcelain-v2-unborn"
+        unborn_repo.mkdir()
+        run_git(unborn_repo, ["init", "-b", "main"])
+        assert {key: compute_snapshot(unborn_repo)[key] for key in ("tree", "stagedTree", "dirty", "branch", "head", "files")} == {
+            key: reference_snapshot(unborn_repo)[key] for key in ("tree", "stagedTree", "dirty", "branch", "head", "files")
+        }
+        results.append({"test": "snapshot_porcelain_v2_differential_equivalence", "passed": True})
+
+        # 33. Read-only snapshots reject unsafe destinations and only overwrite marked snapshots.
+        ro_external = root / "ro-external"
+        ro_external.mkdir()
+        (ro_external / "keep.txt").write_text("keep\n", encoding="utf-8")
+        ro_base_args = dict(repo=str(repo), baseline="HEAD", from_tree=None, to_tree=None, out=None, max_bytes=0, allow_truncate=False)
+        for unsafe_path in (ro_external, repo, root):
+            try:
+                cmd_export_review(argparse.Namespace(**ro_base_args, readonly_snapshot=str(unsafe_path)))
+                raise AssertionError(f"readonly export must reject {unsafe_path}")
+            except ValueError as exc:
+                assert "Refusing" in str(exc)
+        ro_symlink_target = root / "ro-link-target"
+        ro_symlink_target.mkdir()
+        ro_symlink = root / "ro-link"
+        ro_symlink.symlink_to(ro_symlink_target, target_is_directory=True)
+        try:
+            cmd_export_review(argparse.Namespace(**ro_base_args, readonly_snapshot=str(ro_symlink)))
+            raise AssertionError("readonly export must reject symlink")
+        except ValueError as exc:
+            assert "symlink" in str(exc)
+        ro_sentinel_link_target = root / "ro-sentinel-link-target.txt"
+        ro_sentinel_link_target.write_text("outside\n", encoding="utf-8")
+        ro_sentinel_link_dir = root / "ro-sentinel-link-dir"
+        ro_sentinel_link_dir.mkdir()
+        (ro_sentinel_link_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+        (ro_sentinel_link_dir / RO_SNAPSHOT_SENTINEL).symlink_to(ro_sentinel_link_target)
+        try:
+            cmd_export_review(argparse.Namespace(**ro_base_args, readonly_snapshot=str(ro_sentinel_link_dir)))
+            raise AssertionError("sentinel symlink must be rejected")
+        except ValueError as exc:
+            assert "non-snapshot" in str(exc)
+        assert (ro_sentinel_link_dir / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+        assert (ro_sentinel_link_dir / RO_SNAPSHOT_SENTINEL).is_symlink()
+        ro_marked = root / "ro-marked"
+        ro_marked.mkdir()
+        (ro_marked / RO_SNAPSHOT_SENTINEL).write_text("old\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_export_review(argparse.Namespace(**ro_base_args, readonly_snapshot=str(ro_marked))) == 0
+        assert (ro_marked / RO_SNAPSHOT_SENTINEL).is_file()
+        chain_repo = root / "readonly-chain-repo"
+        chain_repo.mkdir()
+        run_git(chain_repo, ["init", "-b", "main"])
+        run_git(chain_repo, ["config", "user.email", "selftest@example.invalid"])
+        run_git(chain_repo, ["config", "user.name", "Selftest"])
+        chain_dir = chain_repo / "a"
+        chain_dir.mkdir()
+        (chain_dir / "zlink").symlink_to("..")
+        (chain_dir / "escape").symlink_to("zlink/../../outside")
+        run_git(chain_repo, ["add", "a/zlink", "a/escape"])
+        run_git(chain_repo, ["commit", "-m", "symlink chain"])
+        chain_target = root / "chain-target"
+        chain_target.mkdir()
+        (chain_target / RO_SNAPSHOT_SENTINEL).write_text("old\n", encoding="utf-8")
+        (chain_target / "keep.txt").write_text("keep\n", encoding="utf-8")
+        chain_export_args = dict(ro_base_args)
+        chain_export_args["repo"] = str(chain_repo)
+        chain_export_args["readonly_snapshot"] = str(chain_target)
+        try:
+            cmd_export_review(argparse.Namespace(**chain_export_args))
+            raise AssertionError("chained symlink must be rejected")
+        except ValueError as exc:
+            assert "Unsafe archive chained symlink target" in str(exc)
+        assert (chain_target / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+        assert (chain_target / RO_SNAPSHOT_SENTINEL).read_text(encoding="utf-8") == "old\n"
+        results.append({"test": "readonly_snapshot_safety_guard", "passed": True})
+
+        # 34. Existing v3 counters and verification alignment cannot be bypassed by omitted flags.
+        gate_ledger = root / "v3-gate-existing-counts.json"
+        def gate_upsert(**updates: Any) -> argparse.Namespace:
+            base_args = {
+                "repo": str(repo), "file": str(gate_ledger), "ledger_action": "upsert-wave", "wave_id": "W1",
+                "title": None, "status": None, "depends_on": None, "requirements": None, "worktree": None,
+                "branch": None, "workspace_id": None, "exec_agent_id": None, "model": None, "review_tier": None,
+                "review_rationale": None, "snapshot_tree": None, "snapshot_verified": None, "repair_count": None,
+                "delta_review_count": None, "p0": None, "p1": None, "p2": None, "p3_dropped": None,
+                "commit_sha": None, "metrics": None, "next_action": None, "pushed": None, "deadline_at": None,
+                "override_actor": None, "override_reason": None,
+            }
+            base_args.update(updates)
+            return argparse.Namespace(**base_args)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(gate_ledger), ledger_action="init", project="Gate", goal="gate",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_gate", context_limit=300000, workspace_id=None, force=False,
+            )) == 0
+            assert cmd_ledger(gate_upsert(status="reviewing", snapshot_verified="true", repair_count=0)) == 0
+        with _ledger_lock(gate_ledger):
+            gate_data = load_ledger(gate_ledger)
+            _find_wave(gate_data, "W1")["repairCount"] = 3
+            _save_ledger_unlocked(gate_ledger, gate_data)
+        try:
+            cmd_ledger(gate_upsert(status="done", snapshot_verified="true"))
+            raise AssertionError("existing repairCount must be enforced when omitted")
+        except PolicyViolationError as exc:
+            assert "repairCount" in str(exc)
+        with _ledger_lock(gate_ledger):
+            gate_data = load_ledger(gate_ledger)
+            gate_wave = _find_wave(gate_data, "W1")
+            gate_wave["repairCount"] = 0
+            gate_wave["lastVerifiedTree"] = "matching-tree"
+            gate_wave["lastVerifiedExitCode"] = None
+            _save_ledger_unlocked(gate_ledger, gate_data)
+        try:
+            cmd_ledger(gate_upsert(status="done", snapshot_verified="true", snapshot_tree="wrong-tree"))
+            raise AssertionError("snapshotTreeB in the same completion call must be enforced")
+        except PolicyViolationError as exc:
+            assert "snapshotTreeB" in str(exc)
+        with _ledger_lock(gate_ledger):
+            gate_data = load_ledger(gate_ledger)
+            gate_wave = _find_wave(gate_data, "W1")
+            gate_wave["status"] = "done"
+            gate_wave["snapshotTreeB"] = "stale-tree"
+            gate_wave["snapshotVerified"] = True
+            gate_wave["lastVerifiedTree"] = "matching-tree"
+            gate_wave["lastVerifiedExitCode"] = None
+            _save_ledger_unlocked(gate_ledger, gate_data)
+        try:
+            cmd_ledger(gate_upsert(snapshot_tree="wrong-tree"))
+            raise AssertionError("snapshotTreeB update on a done wave must be enforced")
+        except PolicyViolationError as exc:
+            assert "snapshotTreeB" in str(exc)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(gate_upsert(
+                status="done", snapshot_verified="true", snapshot_tree="matching-tree",
+            )) == 0
+        with _ledger_lock(gate_ledger):
+            gate_data = load_ledger(gate_ledger)
+            gate_wave = _find_wave(gate_data, "W1")
+            gate_wave["lastVerifiedExitCode"] = 1
+            gate_wave["snapshotTreeB"] = "tree-b"
+            gate_wave["lastVerifiedTree"] = "tree-a"
+            _save_ledger_unlocked(gate_ledger, gate_data)
+        try:
+            cmd_ledger(gate_upsert(status="done", snapshot_verified="true"))
+            raise AssertionError("verification alignment must be enforced")
+        except PolicyViolationError as exc:
+            assert "verification exit code" in str(exc) and "snapshotTreeB" in str(exc)
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(gate_upsert(
+                status="done", snapshot_verified="true", override_actor="auditor", override_reason="gate review",
+            )) == 0
+        results.append({"test": "v3_gate_existing_counts_and_verified_tree_alignment", "passed": True})
+
+        # 35. checkpoint --run samples the post-run tree and rejects expected-tree pollution.
+        drift_repo = root / "checkpoint-drift-repo"
+        drift_repo.mkdir()
+        run_git(drift_repo, ["init", "-b", "main"])
+        run_git(drift_repo, ["config", "user.email", "selftest@example.invalid"])
+        run_git(drift_repo, ["config", "user.name", "Selftest"])
+        (drift_repo / "base.txt").write_text("base\n", encoding="utf-8")
+        run_git(drift_repo, ["add", "base.txt"])
+        run_git(drift_repo, ["commit", "-m", "base"])
+        drift_ledger = root / "checkpoint-drift-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(drift_repo), file=str(drift_ledger), ledger_action="init", project="Drift", goal="drift",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_drift", context_limit=300000, workspace_id=None, force=False,
+            )) == 0
+            drift_wave_args = vars(gate_upsert()).copy()
+            drift_wave_args.update({"repo": str(drift_repo), "file": str(drift_ledger), "status": "pending"})
+            assert cmd_ledger(argparse.Namespace(**drift_wave_args)) == 0
+        expected_drift_tree = compute_snapshot(drift_repo)["tree"]
+        drift_file = drift_repo / "post-run-drift.txt"
+        drift_counter = root / "drift-verify-count.txt"
+        drift_counter.write_text("0", encoding="utf-8")
+        drift_code = (
+            f"from pathlib import Path; c=Path({repr(str(drift_counter))}); "
+            f"c.write_text(str(int(c.read_text())+1)); Path({repr(str(drift_file))}).write_text('polluted\\n')"
+        )
+        drift_cmd = f'{python_cmd} -c "{drift_code}"'
+        drift_buf = io.StringIO()
+        with contextlib.redirect_stdout(drift_buf):
+            drift_rc = cmd_ledger(argparse.Namespace(
+                repo=str(drift_repo), file=str(drift_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd=None, exit_code=None, run=drift_cmd, no_cache=False, timeout_sec=30,
+                note="post-run drift", expected_tree=expected_drift_tree,
+            ))
+        drift_out = json.loads(drift_buf.getvalue())
+        assert drift_rc == 2 and drift_out["reason"] == "post_run_tree_drift"
+        assert drift_out["checkpoint"]["treeChangedDuringRun"] is True
+        drift_cache = _verify_cache_path(drift_repo)
+        if drift_cache.exists():
+            drift_cache_entries = json.loads(drift_cache.read_text(encoding="utf-8")).get("entries", {})
+            assert drift_out["checkpoint"]["cacheKey"] not in drift_cache_entries
+        assert _find_wave(load_ledger(drift_ledger), "W1")["lastVerifiedExitCode"] == 2
+        run_git(drift_repo, ["clean", "-fd"])
+        assert compute_snapshot(drift_repo)["tree"] == expected_drift_tree
+        drift_buf = io.StringIO()
+        with contextlib.redirect_stdout(drift_buf):
+            drift_rc_second = cmd_ledger(argparse.Namespace(
+                repo=str(drift_repo), file=str(drift_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd=None, exit_code=None, run=drift_cmd, no_cache=False, timeout_sec=30,
+                note="post-run drift repeated", expected_tree=expected_drift_tree,
+            ))
+        drift_out_second = json.loads(drift_buf.getvalue())
+        assert drift_rc_second == 2 and drift_out_second["reason"] == "post_run_tree_drift"
+        assert drift_counter.read_text(encoding="utf-8") == "2"
+        run_git(drift_repo, ["clean", "-fd"])
+        no_expected_pre_tree = compute_snapshot(drift_repo)["tree"]
+        no_expected_file = drift_repo / "post-run-no-expected.txt"
+        no_expected_code = f"from pathlib import Path; Path({repr(str(no_expected_file))}).write_text('polluted\\n')"
+        no_expected_buf = io.StringIO()
+        with contextlib.redirect_stdout(no_expected_buf):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(drift_repo), file=str(drift_ledger), ledger_action="checkpoint", wave_id="W1",
+                verified_cmd=None, exit_code=None, run=f'{python_cmd} -c "{no_expected_code}"',
+                no_cache=False, timeout_sec=30, note="post-run drift without expected tree", expected_tree=None,
+            )) == 0
+        no_expected_out = json.loads(no_expected_buf.getvalue())
+        no_expected_cp = no_expected_out["checkpoint"]
+        no_expected_wave = _find_wave(load_ledger(drift_ledger), "W1")
+        assert no_expected_cp["treeChangedDuringRun"] is True
+        assert no_expected_wave["lastVerifiedTree"] == no_expected_pre_tree
+        assert no_expected_wave["lastVerifiedTree"] != no_expected_cp["postTree"]
+        no_expected_cache = _verify_cache_path(drift_repo)
+        if no_expected_cache.exists():
+            no_expected_entries = json.loads(no_expected_cache.read_text(encoding="utf-8")).get("entries", {})
+            assert no_expected_cp["cacheKey"] not in no_expected_entries
+        results.append({"test": "checkpoint_post_run_tree_drift_guard", "passed": True})
+
+        # 36. Ledger status reduction is deterministic and completion clears only stale nextAction.
+        reducer_ledger = root / "reducer-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(reducer_ledger), ledger_action="init", project="Reducer", goal="reduce",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_reduce", context_limit=300000, workspace_id=None, force=False,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W1", "status": "reviewing", "next_action": "review"})) == 0
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W2", "status": "executing", "next_action": "execute"})) == 0
+        assert load_ledger(reducer_ledger)["status"] == "reviewing"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W1", "status": "blocked"})) == 0
+        assert load_ledger(reducer_ledger)["status"] == "blocked"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W1", "status": "executing", "next_action": "temporary"})) == 0
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W1", "status": "committed", "snapshot_verified": "true"})) == 0
+        assert _find_wave(load_ledger(reducer_ledger), "W1")["nextAction"] is None
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reducer_ledger), "wave_id": "W1", "status": "done", "snapshot_verified": "true", "next_action": "delivery"})) == 0
+        assert _find_wave(load_ledger(reducer_ledger), "W1")["nextAction"] == "delivery"
+        complete_committed = {"schemaVersion": 2, "status": "blocked", "waves": [{"status": "committed"}]}
+        _reduce_ledger_status(complete_committed)
+        assert complete_committed["status"] == "committed"
+        complete_done = {"schemaVersion": 2, "status": "blocked", "waves": [{"status": "done"}]}
+        _reduce_ledger_status(complete_done)
+        assert complete_done["status"] == "done"
+        schema3_incomplete = {
+            "schemaVersion": 3,
+            "status": "blocked",
+            "waves": [{
+                "id": "W1", "status": "done", "snapshotVerified": False,
+                "findings": {"p0": 0, "p1": 0}, "lastVerifiedExitCode": 0,
+                "snapshotTreeB": None, "lastVerifiedTree": None,
+            }],
+        }
+        _reduce_ledger_status(schema3_incomplete)
+        assert schema3_incomplete["status"] == "awaiting_user"
+        committed_pending = {"schemaVersion": 2, "status": "committed", "waves": [{"status": "committed"}, {"status": "pending"}]}
+        _reduce_ledger_status(committed_pending)
+        assert committed_pending["status"] == "pending"
+        pending_fallback = {"schemaVersion": 2, "status": "blocked", "waves": [{"status": "pending"}]}
+        _reduce_ledger_status(pending_fallback)
+        assert pending_fallback["status"] == "pending"
+        full_stop = {"schemaVersion": 2, "status": "full-stop", "waves": [{"status": "done"}]}
+        _reduce_ledger_status(full_stop)
+        assert full_stop["status"] == "full-stop"
+        results.append({"test": "deterministic_ledger_status_reducer_and_scoped_next_action", "passed": True})
+
+        # 37. Reviewer rounds persist and stale delta budgets produce a non-destructive warning.
+        reviewer_round_ledger = root / "reviewer-round-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(reviewer_round_ledger), ledger_action="init", project="Review", goal="round",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_review", context_limit=300000, workspace_id=None, force=False,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(**{**vars(gate_upsert()), "file": str(reviewer_round_ledger), "status": "reviewing"})) == 0
+        reviewer_buf = io.StringIO()
+        with contextlib.redirect_stdout(reviewer_buf):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(reviewer_round_ledger), ledger_action="add-reviewer", wave_id="W1",
+                agent_id="delta-reviewer", model="codex", status=None, verdict="LGTM", round="delta",
+                p0=None, p1=None, p2=None,
+            )) == 0
+        reviewer_out = json.loads(reviewer_buf.getvalue())
+        assert reviewer_out["reviewer"]["round"] == "delta" and "warning" in reviewer_out
+        results.append({"test": "reviewer_round_and_stale_delta_warning", "passed": True})
+
+        # 38. Corrupt ledger roots and field types fail with clear ValueErrors and CLI JSON errors.
+        corrupt_values = [
+            [],
+            "bad",
+            None,
+            {"waves": "bad"},
+            {"waves": ["bad"]},
+            {"activeRun": "bad"},
+            {"extreme": []},
+            {"ownerWorkspaceId": 123},
+        ]
+        for index, corrupt_value in enumerate(corrupt_values):
+            corrupt_path = root / f"corrupt-{index}.json"
+            corrupt_path.write_text(json.dumps(corrupt_value), encoding="utf-8")
+            try:
+                load_ledger(corrupt_path)
+                raise AssertionError(f"corrupt ledger must fail: {corrupt_value!r}")
+            except ValueError as exc:
+                assert "Corrupt ledger" in str(exc)
+            corrupt_proc = subprocess.run(
+                [sys.executable, script_path, "ledger", "--file", str(corrupt_path), "status"],
+                capture_output=True, text=True, check=False,
+            )
+            assert corrupt_proc.returncode == 1
+            assert "error" in json.loads(corrupt_proc.stderr)
+        results.append({"test": "corrupt_ledger_structural_validation", "passed": True})
+
+        # 39. Sixteen concurrent writers retain every revision and leave valid JSON.
+        stress_ledger = root / "stress-16-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(stress_ledger), ledger_action="init", project="Stress", goal="writers",
+                mode="standard", schema_version=3, branch=None, baseline_sha=None, stage="Stage 3",
+                orchestrator_id="orch_stress", context_limit=300000, workspace_id=None, force=False,
+            )) == 0
+        stress_before = load_ledger(stress_ledger)["revision"]
+        stress_commands = [
+            [sys.executable, script_path, "ledger", "--file", str(stress_ledger), "upsert-wave", "--wave-id", f"SW{idx}", "--status", "executing"]
+            for idx in range(16)
+        ]
+        stress_procs = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for command in stress_commands]
+        stress_outputs = [proc.communicate(timeout=40) for proc in stress_procs]
+        assert all(proc.returncode == 0 for proc in stress_procs), stress_outputs
+        stress_raw = json.loads(stress_ledger.read_text(encoding="utf-8"))
+        assert stress_raw["revision"] == stress_before + 16
+        assert len(stress_raw["waves"]) == 16
+        results.append({"test": "stress_16_concurrent_ledger_writers", "passed": True, "writes": 16})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -3358,6 +4114,7 @@ def build_parser() -> argparse.ArgumentParser:
     lr.add_argument("--model", default=None)
     lr.add_argument("--status", default=None)
     lr.add_argument("--verdict", default=None)
+    lr.add_argument("--round", choices=["initial", "delta"], default=None)
     lr.add_argument("--p0", type=int, default=None)
     lr.add_argument("--p1", type=int, default=None)
     lr.add_argument("--p2", type=int, default=None)
