@@ -40,11 +40,15 @@ ALLOWED_STAGE_STATUSES = (
     "executing",
     "reviewing",
     "repairing",
+    "awaiting_user",
+    "slice_reached",
     "committed",
     "done",
     "blocked",
     "full-stop",
 )
+ALLOWED_RUN_POLICIES = ("liveness", "slice")
+ALLOWED_RUN_STOP_STATES = ("stopped", "completed", "failed", "timed_out", "slice_reached")
 ALLOWED_REVIEWER_STATUSES = (
     "pending",
     "running",
@@ -1126,7 +1130,7 @@ def _resolve_target_repo(
     return resolve_repo(None)
 
 
-TERMINAL_RUN_STATES = {"timed_out", "failed", "stopped", "completed"}
+TERMINAL_RUN_STATES = {"timed_out", "failed", "stopped", "completed", "slice_reached"}
 
 
 def _archive_run(data: dict[str, Any], run_entry: dict[str, Any]) -> None:
@@ -1372,7 +1376,7 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 data["stage"] = args.stage
             if args.status is not None:
                 data["status"] = args.status
-                if args.status in {"reviewing", "committed", "done", "full-stop"}:
+                if args.status in {"reviewing", "awaiting_user", "slice_reached", "committed", "done", "full-stop"}:
                     _clear_terminal_active_run(data)
             workspace_id = (getattr(args, "workspace_id", None) or "").strip() or None
             if workspace_id:
@@ -1661,7 +1665,17 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                     if isinstance(rev, dict) and str(rev.get("status", "")).lower() in {"running", "reviewing"}:
                         rev["status"] = "done"
                         rev["updatedAt"] = now_ts
-            if args.status in {"executing", "running", "reviewing", "repairing", "committed", "done", "full-stop"}:
+            if args.status in {
+                "executing",
+                "running",
+                "reviewing",
+                "repairing",
+                "awaiting_user",
+                "slice_reached",
+                "committed",
+                "done",
+                "full-stop",
+            }:
                 _clear_terminal_active_run(data, wave_id=args.wave_id)
             audit_entry = None
             if override_violations and override_creds is not None:
@@ -1803,10 +1817,19 @@ def cmd_run(args: argparse.Namespace) -> int:
                 superseded["endedAt"] = utc_now()
                 superseded["lastError"] = "superseded by a forced run start"
                 _archive_run(data, superseded)
-            elif isinstance(active, dict) and active.get("state") == "timed_out":
+            elif isinstance(active, dict) and active.get("state") in {"timed_out", "slice_reached"}:
                 if not active.get("endedAt"):
                     active["endedAt"] = utc_now()
                 _archive_run(data, active)
+            raw_policy = (getattr(args, "policy", None) or "auto").strip().lower()
+            if raw_policy == "auto":
+                policy = "slice" if data.get("mode") == "long-run" else "liveness"
+            elif raw_policy in ALLOWED_RUN_POLICIES:
+                policy = raw_policy
+            else:
+                raise ValueError(
+                    f"Invalid run policy: {raw_policy!r} (allowed: auto, {', '.join(ALLOWED_RUN_POLICIES)})"
+                )
             prior = [int(r.get("attempt", 0)) for r in history if r.get("waveId") == args.wave_id]
             if isinstance(active, dict) and active.get("waveId") == args.wave_id:
                 prior.append(int(active.get("attempt", 0)))
@@ -1816,6 +1839,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             run = {
                 "runId": uuid.uuid4().hex, "waveId": args.wave_id, "attempt": attempt,
                 "agentId": agent_id, "workspaceId": args.workspace_id, "startTree": snap["tree"],
+                "policy": policy,
                 "deadlineAt": deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
                 "lastHeartbeatAt": utc_now(), "state": "running", "lastError": None,
             }
@@ -1867,6 +1891,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             wave = _find_wave(data, active["waveId"])
             if args.state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
                 wave["status"] = "blocked"
+            elif args.state == "slice_reached" and wave.get("status") not in {"committed", "done"}:
+                wave["status"] = "slice_reached"
             _set_health(data, heartbeat=True)
             _save_ledger_unlocked(ledger_path, data)
             print(json.dumps({"ok": True, "idempotent": False, "activeRun": active}, ensure_ascii=False, indent=2))
@@ -3135,6 +3161,74 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert m4["cached"] is False and mono_counter.read_text(encoding="utf-8") == "3"
         results.append({"test": "monorepo_nested_lockfile_cache_invalidation", "passed": True})
 
+        # 31. Dual-policy leases (liveness vs slice), repeated sliding extensions, slice_reached, and awaiting_user.
+        policy_ledger = root / "policy-ledger.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), ledger_action="init",
+                goal="dual-policy", project="policy-demo", mode="standard",
+                branch=None, baseline_sha=None, stage="Stage 2", orchestrator_id="orch_p",
+                context_limit=300000, workspace_id="wks_p", force=True, schema_version=3,
+            )) == 0
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), ledger_action="upsert-wave",
+                wave_id="W1", title="Standard wave", status="executing",
+                depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None,
+                snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None,
+                p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None,
+                next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None,
+            )) == 0
+        std_start_buf = io.StringIO()
+        with contextlib.redirect_stdout(std_start_buf):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), run_action="start", wave_id="W1",
+                agent_id="exec_live", workspace_id="wks_p", timeout_sec=900, policy="auto", next_action=None, force=False,
+            )) == 0
+        std_run = json.loads(std_start_buf.getvalue())["activeRun"]
+        assert std_run["policy"] == "liveness"
+        # Sliding heartbeat can extend multiple times cleanly without hard cap.
+        for expected_ext in (1, 2):
+            hb_buf = io.StringIO()
+            with contextlib.redirect_stdout(hb_buf):
+                assert cmd_run(argparse.Namespace(
+                    repo=str(repo), file=str(policy_ledger), run_action="heartbeat",
+                    run_id=std_run["runId"], note=f"sliding {expected_ext}", extend_sec=600,
+                )) == 0
+            assert json.loads(hb_buf.getvalue())["activeRun"]["graceExtensions"] == expected_ext
+        # Explicit slice policy stops cleanly into slice_reached (NOT blocked!).
+        slice_start_buf = io.StringIO()
+        with contextlib.redirect_stdout(slice_start_buf):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), run_action="start", wave_id="W1",
+                agent_id="exec_slice", workspace_id="wks_p", timeout_sec=1800, policy="slice", next_action=None, force=True,
+            )) == 0
+        slice_run = json.loads(slice_start_buf.getvalue())["activeRun"]
+        assert slice_run["policy"] == "slice"
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), run_action="stop",
+                run_id=slice_run["runId"], state="slice_reached", error="时间片到点，等待检查点与续跑",
+            )) == 0
+        after_slice = load_ledger(policy_ledger)
+        assert after_slice["activeRun"]["state"] == "slice_reached"
+        assert after_slice["waves"][0]["status"] == "slice_reached"
+        # Moving to awaiting_user clears terminal slice_reached activeRun cleanly without entering blocked.
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_ledger(argparse.Namespace(
+                repo=str(repo), file=str(policy_ledger), ledger_action="upsert-wave",
+                wave_id="W1", title=None, status="awaiting_user",
+                depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None,
+                exec_agent_id=None, model=None, review_tier=None, review_rationale=None,
+                snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None,
+                p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None,
+                next_action="待确认 UI 样板页截图", pushed=None, deadline_at=None, override_actor=None, override_reason=None,
+            )) == 0
+        after_await = load_ledger(policy_ledger)
+        assert after_await["waves"][0]["status"] == "awaiting_user"
+        assert after_await["activeRun"] is None
+        results.append({"test": "dual_policy_and_non_blocking_states", "passed": True})
+
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
     return 0
 
@@ -3295,6 +3389,7 @@ def build_parser() -> argparse.ArgumentParser:
     rstart.add_argument("--agent-id", required=True)
     rstart.add_argument("--workspace-id", default=None)
     rstart.add_argument("--timeout-sec", type=int, default=1800)
+    rstart.add_argument("--policy", choices=["auto", "liveness", "slice"], default="auto")
     rstart.add_argument("--next-action", default=None)
     rstart.add_argument("--force", action="store_true")
     rheart = rsub.add_parser("heartbeat")
@@ -3307,7 +3402,7 @@ def build_parser() -> argparse.ArgumentParser:
     rstop.add_argument("--repo", default=argparse.SUPPRESS)
     rstop.add_argument("--file", default=argparse.SUPPRESS)
     rstop.add_argument("--run-id", default=None)
-    rstop.add_argument("--state", choices=["stopped", "completed", "failed", "timed_out"], default="stopped")
+    rstop.add_argument("--state", choices=list(ALLOWED_RUN_STOP_STATES), default="stopped")
     rstop.add_argument("--error", default=None)
     rrec = rsub.add_parser("reconcile")
     rrec.add_argument("--repo", default=argparse.SUPPRESS)

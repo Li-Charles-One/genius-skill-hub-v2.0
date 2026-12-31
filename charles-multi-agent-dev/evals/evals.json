@@ -358,13 +358,13 @@
     },
     {
       "id": "paseo-v03-server-sync-and-watchdog",
-      "prompt": "安装 paseo-wave-cockpit 插件后，请说明服务端如何同步波次状态，以及过夜看门狗（含活跃进展宽限与单次合并唤醒）和面板一键操作如何收口。",
+      "prompt": "安装 paseo-wave-cockpit 插件后，请说明服务端如何同步波次状态，以及双策略看门狗（liveness 活性滑窗 vs long-run slice 软分片）、子代理结束自动收口和面板一键操作如何协作。",
       "trigger_expected": true,
-      "expected_output": "Explains that server hooks and LedgerWatcher sync .git/wave-cockpit-ledger.json and live Git commit/push status into workspace.metadata.waveCockpit (with watcher acknowledgment avoiding redundant post-tool rescans, and emit-paseo-metadata + update_workspace as the no-plugin fallback); notes that context compaction is managed natively by each agent (no artificial 90% context nag); covers activeRun.deadlineAt watchdog single active-progress grace (+5m when running and updated within 90s), single merged timeout wakeup with last assistant excerpt (suppressing duplicate canceled turn.after wakeup), request_user_input_async guardrail denial, BLOCKED/timeout/full-stop alerts, and panel actions (sync, 一键清理归档, stop-agent, v3 approve, and v2->v3 migrate).",
+      "expected_output": "Explains that server hooks and LedgerWatcher sync .git/wave-cockpit-ledger.json and live Git commit/push status into workspace.metadata.waveCockpit (with watcher acknowledgment avoiding redundant post-tool rescans, and emit-paseo-metadata + update_workspace as the no-plugin fallback); notes that context compaction is managed natively by each agent (no artificial 90% context nag) and managed child completion auto-settles activeRun to completed on turn.after; covers dual-policy activeRun.deadlineAt watchdog: liveness policy (default for non-long-run) slides indefinitely while active and only marks timed_out/blocked after continuous silence > stallInactivitySec (15m default), whereas slice policy (long-run) grants a +5m wrap-up grace and transitions cleanly into non-blocking slice_reached rather than screaming blocked; awaiting_user handles human sign-off pauses; includes request_user_input_async guardrail denial and panel actions (wave-cockpit.sync, 一键清理归档, stop-agent, v3 approve, v2->v3 migrate).",
       "rubric": [
-        "Describes server-side automatic waveCockpit sync, watcher dedup, and the explicit CLI fallback without legacy 90% context nags",
-        "Describes deadline watchdog single active-progress grace, single merged timeout wakeup with excerpt, and desktop/mobile notifications",
-        "Describes BLOCKED/timeout/full-stop alerts and panel actions including wave-cockpit.sync, 一键清理归档, and v3 upgrade/approval"
+        "Describes server-side automatic waveCockpit sync, watcher dedup, auto-settling activeRun on child completion, and the explicit CLI fallback",
+        "Distinguishes liveness sliding extension from long-run slice_reached soft boundaries and awaiting_user pauses instead of falsely screaming blocked",
+        "Describes guardrail denial, notifications, and panel actions including wave-cockpit.sync, 一键清理归档, and v3 upgrade/approval"
       ],
       "files": [
         "SKILL.md",
@@ -378,7 +378,11 @@
         },
         {
           "type": "contains",
-          "value": "activeRun.deadlineAt"
+          "value": "liveness"
+        },
+        {
+          "type": "contains",
+          "value": "slice_reached"
         },
         {
           "type": "contains",
@@ -794,6 +798,42 @@
         {
           "type": "contains",
           "value": "ignoredFields"
+        }
+      ]
+    },
+    {
+      "id": "dual-policy-lease-and-non-blocking-states",
+      "prompt": "按多 Agent 流程跑一个常规 Standard 模式的大重构波次（需要 45 分钟），为什么不该在 30 分钟时强杀并报「卡住了」？如果是过夜 Long-Run 切片到点，或者 UI 样板页暂停等用户拍板，分别应该落成什么状态？",
+      "trigger_expected": true,
+      "expected_output": "Explains that Fast/Standard modes do not require mandatory wall-clock kill leases and default to policy='liveness' when tracked: the watchdog continuously slides the window while the child keeps progressing and only flags timed_out/blocked after continuous inactivity > stallInactivitySec (default 15m), while auto-settling activeRun to completed on child turn.after; Long-Run uses policy='slice' and transitions cleanly into non-blocking slice_reached after a +5m wrap-up grace; pausing for human sign-off (such as UI sample approval) uses awaiting_user rather than blocked.",
+      "rubric": [
+        "Distinguishes liveness sliding progress tracking from Long-Run slice boundaries so active 45-minute Standard tasks are never killed at 30 minutes",
+        "Uses slice_reached for Long-Run segment handoffs instead of blocked",
+        "Uses awaiting_user for human sign-off pauses instead of blocked",
+        "Explains automatic activeRun settlement on child completion to prevent phantom timeouts"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/extreme-refactor-playbook.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "liveness"
+        },
+        {
+          "type": "contains",
+          "value": "slice_reached"
+        },
+        {
+          "type": "contains",
+          "value": "awaiting_user"
+        },
+        {
+          "type": "contains",
+          "value": "completed"
         }
       ]
     }
