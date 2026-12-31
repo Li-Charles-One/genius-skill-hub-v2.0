@@ -2,7 +2,7 @@
 name: charles-multi-agent-dev
 description: "Charles 个人多 Agent 协作开发流（七维工程北极星分阶段主责 + 快速/标准/分段长任务/极限重构四模式 + 确定性快照与持久化账本/租约 + Paseo 驾驶舱原生工具与护栏 + 纯双家族跨家族盲审）。用户说「用多 Agent 开发」「按多 Agent 流程来」「拆分波次让 Codex 干」「派给 Codex CLI 执行，你来 review 和优化」「把大重构拆成波次派发」「跨工作区/跨仓库联调开发」「长时间无人值守编程」「极限重构」「性能压榨重构」「全面架构与体验重构」「按我们的多 Agent 协作经验干」，或发起大型重构、跨模块功能、性能优化和逻辑修复时使用。不要用于纯文案、错别字、简单问答、纯调研、主机或 VPN 巡检、管理 Paseo 宿主机与定时任务、单次外部第二意见或整包转交不再审收。"
 metadata:
-  version: "3.6.0"
+  version: "3.7.0"
 ---
 
 # Charles Multi-Agent Dev
@@ -14,7 +14,7 @@ metadata:
 | 模式 | 适用场景 | 闭环 |
 |---|---|---|
 | **快速模式（Fast）** | 1–3 个文件的可控逻辑改动/小修（**硬升级阀**：改动 `>5` 文件、有效变动 `>300` 行，或同时跨核心引擎与 UI 边界时，必须提示用户升级为标准波次拆解，禁硬塞进单波 Fast） | 前置门 → 直接写码与定向测 → `snapshot` → 1 轮跨家族内联单审 → 实质修补做 1 轮 `B→C` 差量审 → `full-stop` |
-| **标准波次（Standard）** | 跨模块功能、重构、性能调优、跨仓联调 | 前置门 → 30 秒预扫或按需 Scout → Stage 1 冻结架构与波次 → Stage 2 写码 → Stage 3 双轨验收、分层盲审与 `archive_agent` 回收 → Stage 4–5 → `full-stop` |
+| **标准波次（Standard）** | 跨模块功能、重构、性能调优、跨仓联调（**硬拆阀**：单波次 `>15` 文件或 `>1,000` 净行必须拆分波次，严禁巨石波次） | 前置门 → 30 秒预扫或按需 Scout → Stage 1 冻结架构与波次 → Stage 2 写码 → Stage 3 双轨验收、分层盲审与 `archive_agent` 回收 → Stage 4–5 → `full-stop` |
 | **分段长任务（Long-Run）** | 数小时或过夜无人值守任务 | **禁单次裸跑整夜 `persistent`**；每段 20–40 分钟 + 软分片租约（`policy: "slice"`） → 到点经 `+5m` 收尾宽限温和切入 `slice_reached`（本段到点，**不标红 `blocked`**） → 自动测 → `checkpoint`（`--run` 或 `--verified-cmd --exit-code`） → 持续推进（上下文由 Agent 原生压缩机制自动管理） |
 | **极限重构（Extreme）** | 存量项目全量架构清债、极限性能压榨与按需 UI 升级（允许质疑并重写旧决策） | 按 `references/extreme-refactor-playbook.md` 执行：前置门（Schema v3 原生 `--mode extreme`，旧 v2 驾驶舱可显式 `--schema-version 2` 兼容）+ 持久化性能/按需 UI 基线清单入账 → 决策逆向审计与契约锁 → R1 架构/性能重构（+ 按需 UI 赛道，先冻样板页）→ 最多追加 2 轮数据驱动压榨（R2/R3，触下限或收益 `<5%` 早停）→ 同口径前后总账 → `full-stop`（长耗时叠加 `Long-Run` 单活跃租约串行切片） |
 
@@ -22,10 +22,10 @@ metadata:
 
 ## 双环境工具路由（Paseo 插件 vs 独立 CLI）
 
-- **有 `paseo-wave-cockpit` 原生工具时（首选）**：直接使用 `wave_spawn`、`wave_status`、`wave_ledger`、`wave_review_ops`、`wave_run_ops`（由插件 `agent.open.before` 自动注入，受管子代理不暴露以防越权与浪费 Token）。
-- **`wave_spawn` 闭环**：强制 `provider` 为 `provider/model` 格式，自动绑定可信主控 `parent`、写入 `metadata.waveCockpit`（`managed`/`unattended`/`autoWakeParent`）与展示 `labels`，并对 `codex`/`antigravity` 默认补齐 `modeId: "full-access"`；支持可选 `recordInLedger: true`（+ `leaseTimeoutSec` / `leasePolicy`）在拉起后同步登记盲审者/执行者与租约（**Fast/Standard/短时 Extreme 默认不强制挂定时租约**，仅长跑或需活性监控时开启）；子代理结束或异常关闭由插件自动 `queue` 唤醒主控（无需手动补 `subscribe_agent`），并在子代理正常完成时**自动将对应 `activeRun` 收口为 `completed`**（杜绝幽灵超时），唤醒摘要按角色分级（盲审/Scout/顾问 5,000 字，执行层 2,500 字）。
-- **两道编排护栏（best-effort，不替代安全沙箱）**：`agent.permission.before` 自动同步拒绝受管无人值守子代理的交互提问（`request.kind === "question"`）并引导输出 `BLOCKED`（零影响普通聊天）；`workspace.archive.before` 只读缓存投影，对运行中租约或未推送 `full-stop` 交付弹出归档警告。
-- **驾驶舱事件同步、v3 升级与双策略看门狗**：插件服务端持续同步 `.git/wave-cockpit-ledger.json` 与 Git 状态到 `workspace.metadata.waveCockpit`（RPC：`wave-cockpit.sync`、`wave-cockpit.archive-finished`、`wave-cockpit.stop-agent`、`wave-cockpit.approve`、`wave-cockpit.migrate-v3`）；接续旧任务时若 `wave_status` 返回 `upgradeRecommended: true`（`schemaVersion < 3`），应清理已闭环波次历史遗留 findings 后执行 `wave_ledger(action:"migrate", toVersion:3)` 开启 v3 门禁与 UI 验收。**看门狗严格解耦「真卡死检测（`liveness`）」与「长跑时间片（`slice`）」**：常规模式（`policy: "liveness"`）按连续无进展时长（默认 15 分钟 `stallInactivitySec`）滑动续期——**只要子代理持续干活就无限顺延、绝不按总时长误杀**，已 `idle` 干完活但漏关租约的自动温和收口为 `completed`；仅 `Long-Run`（`policy: "slice"`）在时间片到点给予 `+5m` 收尾宽限后温和暂停落盘 `slice_reached`（面板展示琥珀色「本段到点」，不标红「卡住了」）；等人工确认统一用 `awaiting_user`（「等你确认」）；**只有真正连续无进展超过阈值、权限阻塞或异常失败才硬停代理、落盘 `timed_out` → `blocked` 并唤醒主控**。
+- **双环境工具路由**：懒加载 MCP 宿主（如 Antigravity CLI）经 `call_mcp_tool(ServerName: "paseo", ToolName: "wave_*", ...)` 调用原生驾驶舱工具，原生工具宿主直接调用 `wave_spawn`、`wave_status`、`wave_ledger`、`wave_review_ops`、`wave_run_ops`（由插件 `agent.open.before` 注入，受管子代理不暴露）。
+- **`wave_spawn` 闭环**：强制 `provider` 为 `provider/model`，绑定可信 `parent` 与 `metadata.waveCockpit`；自动为受管子代理关闭 GenUI 注入（`[paseo-plugin-genui:off]` + `PASEO_PLUGIN_GENUI_OFF=1`），并在安全校验过期租约后接管，绝不覆写活代理；结束/异常自动 `queue` 唤醒主控。唤醒摘要为盲审/Scout/顾问 12,000 字、执行层 4,000 字，并写入私有 `0o600` `wakeup-*.md` spill（最多 24 个）。`onCloseAfter` 异常关闭前自动收口匹配活跃租约。
+- **编排护栏与看门狗**：`agent.permission.before` 拒绝受管无人值守子代理交互提问并引导 `BLOCKED`；`workspace.archive.before` 警告活跃租约与未推送交付；截止前对已确认完全空闲/报错的子代理提前温和收口，留 15s 静默期并守卫 `activeTurn`/`nextTurnPending`/`waitingOn`/`backgroundWork`，`error` 落 `failed`，不落 `timed_out`；活跃租约仍按 `liveness`/`slice` 规则处理。原生取消优先 `handle.cancel()`，真实失败才降级 CLI；`stop` 兼容 `done → completed`。
+- **事件同步、状态与校验**：`wave_status` 返回真实 `ledgerRevision`，账本损坏或解析失败必须显式报错；`export-review` 的 `readonlySnapshot: true` 使用唯一临时目录并设 sentinel 防误删，`checkpoint --run` 运行后重采样防树漂移并驱逐验证缓存；账本顶层状态走锁内确定性归约。接续旧任务仍按 `schemaVersion` 迁移 v3。
 - **无插件 / 独立 CLI 环境时**：按需读取 `references/standalone-cli-fallback.md`，用 `<skill-dir>/scripts/wave_ops.py`、`create_agent`（`--workspace-id` 必填）与 `paseo` CLI 完成同等闭环。
 
 ## 七维工程北极星与分阶段主责
@@ -46,7 +46,7 @@ metadata:
 
 | 角色 | 路由与档位 | 核心职责 | 严禁越界 |
 |---|---|---|---|
-| **主控** | `Gemini 4 Neon` | 前置门、预扫、Stage 1 冻结、账本与看板同步（`update_steps` / `mermaid`）、双轨验收、调优补审、去重、原子 commit、归档回收 | 自写/调优未补跨家族审直接交付；并行共用目录；自合 `main`/推远端/自建 PR/改 `.agent-memory/` |
+| **主控** | `Gemini 4 Neon` | 前置门、预扫、Stage 1 冻结、账本与看板同步（`update_steps` / `mermaid`）、双轨验收、调优补审、去重、原子 commit、归档回收 | 跳过跨家族审直接自改/调优交付；并行共用目录；自合 `main`/推远端/自建 PR/改 `.agent-memory/` |
 | **执行层** | `codex/gpt-6.3-astra`（80% `high`，15% 高耦合 `max`，`modeId: "full-access"`，窗口 `258.4K` 控 `≤180K–200K`；轻任务可按需评估 `opencode` 无弹窗否则退回 Codex） | 干净会话按 6 段 Brief 与实证符号写码、定向测与取证；机械修复 ≤5 次、同波次逻辑返工 ≤2 轮 | 凭记忆猜签名；调用 `asyncQuestions`/`request_user_input` 挂起等人；越界写入；吞告警、凑合补丁、弱化断言；擅跑全量套件；自 `commit`/`merge`/`push` |
 | **盲审 / 会诊 / Scout** | **普通单审（80%）**：Codex 写 → `antigravity/gemini-4-neon (xhigh)`；Neon 写/调优 → `codex/gpt-6.3-astra (high/max)`<br>**高危并行双审（Top 20%）**：仅限并发锁/状态机、异步取消、安全权限/沙箱、持久化/迁移、跨仓破坏性协议 5 类白名单（Neon `xhigh` + Codex `high`/`max` + `--readonly-snapshot`）<br>**全员显式 `modeId: "full-access"`** | 只读审变更包/快照或摸底，紧凑输出（盲审只报 P0/P1 每条 ≤5 行，无硬伤写 `LGTM`）；阻断正常结束输出 `BLOCKED` | 改文件或跑副作用命令；长篇散文暴走；挑 P3 风格洁癖或重翻旧账 |
 
@@ -63,7 +63,7 @@ metadata:
 - `references/standalone-cli-fallback.md`：无插件 / 独立 CLI 环境下的 `wave_ops.py` 与 `paseo` CLI 完整命令兜底。
 - `references/domain-media-perf.md`：音视频、实时渲染、GPU 与 `.app` 量化判据（按需加载）。
 - `references/extreme-refactor-playbook.md`：极限重构模式专属手册（按需加载）。
-- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`selftest`（31 项）。
+- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`selftest`（39 项）。
 - `evals/evals.json`：模式、账本、租约、双环境工具/兜底、驾驶舱与负触发评测集。
 
 ## Output Standard

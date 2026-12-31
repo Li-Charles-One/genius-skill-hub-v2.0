@@ -58,4 +58,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 含 31 项故障注入与清单校验，覆盖快照、只读导出与软链安全、并发写与 `.reclaim` 回收、缓存、`checkpoint --expected-tree` 与 `--verified-cmd --exit-code`、12 类锁文件（含 Monorepo 子目录）失效、`add-reviewer` 自动 `done` 与 `p0/p1/p2` 留痕、合法状态报错枚举、幂等 `run stop`、`run heartbeat --extend-sec` 滑动活性续期、`policy: liveness|slice` 双策略与 `slice_reached`/`awaiting_user` 非阻塞状态、`repairing` 租约状态保留与完成自动收口盲审者、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批及 `evals.json` 结构完整性。
+- `selftest` 含 39 项故障注入、差分等价与并发压测，覆盖快照（含 porcelain v2 -z 与 temp-index 差分等价）、只读导出与 sentinel/链式软链安全、16 并发写与 `.reclaim` 回收、缓存、`checkpoint --expected-tree`（含运行后重采样防漂移与防缓存污染）与 `--verified-cmd --exit-code`、12 类锁文件（含 Monorepo 子目录）失效、`add-reviewer`（含 `--round {initial,delta}`、自动 `done` 与 `p0/p1/p2` 留痕）、确定性顶层状态归约、损坏账本结构校验、合法状态报错枚举、幂等 `run stop`、`run heartbeat --extend-sec` 滑动活性续期、`policy: liveness|slice` 双策略与 `slice_reached`/`awaiting_user` 非阻塞状态、`repairing` 租约状态保留与完成自动收口盲审者、进程组超时清理、Schema v1/v2/v3 版本保留与未知字段透传、迁移/回滚、原生 `extreme` 与审计门禁/审批及 `evals.json` 结构完整性。

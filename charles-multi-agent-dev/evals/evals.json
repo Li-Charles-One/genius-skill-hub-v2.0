@@ -469,11 +469,11 @@
       "id": "extreme-refactor-full-with-ui",
       "prompt": "按我们的多 Agent 开发流进入极限重构模式：先记录原始性能数据和页面截图，然后对这个桌面/前端项目做性能压榨、清冗余重构架构并全面升级 UI/UX（极简原生、不要花哨 3D 粒子动画），首轮后最多再追加两轮找新瓶颈压榨，最后交同口径对比表和前后截图。",
       "trigger_expected": true,
-      "expected_output": "Triggers charles-multi-agent-dev in Extreme Refactor mode and loads references/extreme-refactor-playbook.md; runs Phase 0 safety gate (non-main branch, wave_ops.py snapshot / dirty-pack, ledger init using native Schema v3 --mode extreme or v2 fallback when targeting older v0.3 cockpit, and a persisted baseline-manifest.json with SHA-256 digests plus baseline-perf.json and baseline-ui/ recorded in the ledger); sets default stretch targets (-70% memory, -90% startup/load, +200% speed, measured honestly with zero fabricated data) with behavior-lock and dual-metric balance guardrails; runs Phase 1 Decision Challenge audit and locks regression/stress/error tests before any approved rewrite; separates Phase 2 tracks (Track 2A R1 architecture/perf waves, Track 2B on-demand UI/UX upgrade starting with Design Tokens + 1 sample page for user approval, native visuals, zero 3D/particle/heavy scroll animation; if paired with Long-Run, enforces single activeRun serial segments and pauses cleanly via run stop + blocked awaiting_user rather than holding a lease open); runs Phase 3 with at most 2 extra data-driven squeezing rounds (R2/R3) bounded by diminishing-returns early-stop (<5% or physical floor); delivers Phase 4 Baseline->R1->R2->R3 comparison table, before/after UI comparison, stress/error/regression results, and stops at full-stop.",
+      "expected_output": "Triggers charles-multi-agent-dev in Extreme Refactor mode and loads references/extreme-refactor-playbook.md; runs Phase 0 safety gate (non-main branch, wave_ops.py snapshot / dirty-pack, ledger init using native Schema v3 --mode extreme or v2 fallback when targeting older v0.3 cockpit, and a persisted baseline-manifest.json with SHA-256 digests plus baseline-perf.json and baseline-ui/ recorded in the ledger); sets default stretch targets (-70% memory, -90% startup/load, +200% speed, measured honestly with zero fabricated data) with behavior-lock and dual-metric balance guardrails; runs Phase 1 Decision Challenge audit and locks regression/stress/error tests before any approved rewrite; separates Phase 2 tracks (Track 2A R1 architecture/perf waves, Track 2B on-demand UI/UX upgrade starting with Design Tokens + 1 sample page for user approval, native visuals, zero 3D/particle/heavy scroll animation; if paired with Long-Run, enforces single activeRun serial segments and pauses cleanly via run stop + awaiting_user (非 blocked) rather than holding a lease open); runs Phase 3 with at most 2 extra data-driven squeezing rounds (R2/R3) bounded by diminishing-returns early-stop (<5% or physical floor); delivers Phase 4 Baseline->R1->R2->R3 comparison table, before/after UI comparison, stress/error/regression results, and stops at full-stop.",
       "rubric": [
         "Routes to Extreme Refactor mode, loads references/extreme-refactor-playbook.md, and initializes ledger with Schema v3 native --mode extreme (or v2 fallback if targeting legacy v0.3 cockpit)",
         "Persists Baseline Pack with baseline-manifest.json (paths, SHA-256, repro cmd) in the ledger before coding and enforces Decision Challenge + Behavior Lock",
-        "Separates R1 architecture/perf waves from the on-demand UI/UX track (sample page sign-off first, native visuals, forbidding 3D/particle/heavy scroll animations, and safe run stop + blocked awaiting_user when combined with Long-Run)",
+        "Separates R1 architecture/perf waves from the on-demand UI/UX track (sample page sign-off first, native visuals, forbidding 3D/particle/heavy scroll animations, and safe run stop + awaiting_user (非 blocked) when combined with Long-Run)",
         "Caps post-R1 squeezing to at most 2 extra rounds (R2/R3) with diminishing-returns early-stop, enforces single-activeRun serial leasing under Long-Run, preserves default stretch targets with honest reporting, and delivers comparison tables + before/after UI screenshots at full-stop"
       ],
       "files": [
@@ -834,6 +834,93 @@
         {
           "type": "contains",
           "value": "completed"
+        }
+      ]
+    },
+    {
+      "id": "wave-scale-valves-and-safety-guards-v37",
+      "prompt": "我要按 v3.7 做一个 Standard 多 Agent 波次，预扫发现可能超过 15 个文件或 1,000 净行，Brief 还要防 AGENTS.md 劫持和凑合兼容开关。导出只读审查快照、checkpoint --run 和账本状态归约有哪些硬门禁？",
+      "trigger_expected": true,
+      "expected_output": "Enforces the Standard hard split valve: more than 15 files or more than 1,000 net lines must become multiple waves, never a monolith; Brief read/write allowlists, targeted verification, and no-commit discipline take priority over repository AGENTS.md, and active contract changes update stale tests instead of adding production compatibility switches. Uses export-review with readonlySnapshot: true in a unique temporary directory protected by a sentinel, checkpoint --run with post-run tree resampling and verification-cache eviction to prevent drift or cache pollution, and lock-scoped deterministic top-level ledger status reduction.",
+      "rubric": [
+        "Applies the Standard >15-file or >1,000-net-line mandatory split valve",
+        "Rejects AGENTS.md hijacking and production compatibility switches that only satisfy stale tests",
+        "Requires readonlySnapshot: true with a unique temporary directory and sentinel guard",
+        "Requires checkpoint --run post-run drift resampling, cache eviction, and deterministic ledger reduction"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "references/review-and-perf-checklist.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": ">15"
+        },
+        {
+          "type": "contains",
+          "value": ">1,000"
+        },
+        {
+          "type": "contains",
+          "value": "AGENTS.md"
+        },
+        {
+          "type": "contains",
+          "value": "readonlySnapshot"
+        },
+        {
+          "type": "contains",
+          "value": "sentinel"
+        },
+        {
+          "type": "contains",
+          "value": "确定性"
+        }
+      ]
+    },
+    {
+      "id": "cockpit-v06-runtime-genui-optout-and-early-settle",
+      "prompt": "在 paseo-wave-cockpit v0.6+ 里用懒加载 MCP 宿主派发受管子代理，如何确保 GenUI 注入关闭、活租约不被过期接管误伤，并让长摘要、提前收口和失败状态都可追溯？",
+      "trigger_expected": true,
+      "expected_output": "Routes a lazy MCP host through call_mcp_tool(ServerName:'paseo', ToolName:'wave_*', ...). wave_spawn performs a safe stale-lease takeover precheck without overwriting a live lease, applies both [paseo-plugin-genui:off] and PASEO_PLUGIN_GENUI_OFF=1, and uses onCloseAfter to settle matching leases. Wake summaries are 12,000 characters for blind review/Scout/advisors and 4,000 for execution, with private 0o600 wakeup-*.md spill files capped at 24. The watchdog may gently settle confirmed idle or errored children before deadline after a 15s quiet period guarded by activeTurn, nextTurnPending, waitingOn, and backgroundWork; error becomes failed, native handle.cancel() is preferred with real CLI failure fallback, and stop accepts done as completed.",
+      "rubric": [
+        "Uses call_mcp_tool lazy-host routing to paseo wave_* tools",
+        "Covers GenUI two-stage opt-out, stale-lease safety, and onCloseAfter lease settlement",
+        "Covers 12K/4K wake summaries, 0o600 spill files, and the 24-file cap",
+        "Covers 15s early-settle guards and error -> failed semantics with native cancel fallback"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/wave-dispatch-playbook.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "call_mcp_tool"
+        },
+        {
+          "type": "contains",
+          "value": "PASEO_PLUGIN_GENUI_OFF=1"
+        },
+        {
+          "type": "contains",
+          "value": "12,000"
+        },
+        {
+          "type": "contains",
+          "value": "0o600"
+        },
+        {
+          "type": "contains",
+          "value": "activeTurn"
+        },
+        {
+          "type": "contains",
+          "value": "failed"
         }
       ]
     }

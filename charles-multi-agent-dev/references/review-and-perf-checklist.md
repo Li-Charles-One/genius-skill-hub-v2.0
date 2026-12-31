@@ -1,6 +1,6 @@
 # 主控双轨验收、七维质检、快照盲审与护栏手册
 
-本文件是 **双轨验收（轨 A 程序 + 轨 B 用户体验与双层多模态）、七维北极星质检与反假绿五点、`wave_ops.py` 确定性快照与只读盲审、四档分流、主控调优补审、递归截断及护栏一进一出** 的操作真源。派发与 Paseo 驾驶舱（v0.5+）契约见 `references/wave-dispatch-playbook.md`；**涉及音视频、实时渲染、GPU 着色器或桌面 `.app` 时同步加载 `references/domain-media-perf.md`。**
+本文件是 **双轨验收（轨 A 程序 + 轨 B 用户体验与双层多模态）、七维北极星质检与反假绿五点、`wave_ops.py` 确定性快照与只读盲审、四档分流、主控调优补审、递归截断及护栏一进一出** 的操作真源。派发与 Paseo 驾驶舱（v0.6+）契约见 `references/wave-dispatch-playbook.md`；**涉及音视频、实时渲染、GPU 着色器或桌面 `.app` 时同步加载 `references/domain-media-perf.md`。**
 
 > **双轨铁律（缺一不可）**：程序检查全绿但用户体验别扭 = 不合格；用户体验顺滑但程序指标/正确性不过 = 同样不合格。（跨仓破坏性升级上游波次可将下游体验暂标为 `待跨仓联调`，在 Stage 4 兑现。）
 
@@ -24,7 +24,7 @@
 5. **防范围膨胀与「辩护型补丁注释」**：检查是否顺手引入契约外抽象、无关重构或越界塞入白名单外资产（长跑波次尤须严查体量膨胀）；严查绕过根因的凑合补丁（workaround）及辩护注释（后波 Agent 会照抄蔓延），必须改修根因或转 lint 报错，仅留解释并发顺序/硬件怪癖的精炼 `why` 注释。
 6. **反假绿精练审查（Anti Green-Test Trap 五点必查）**：测试全绿不等于代码达到可合并的精练水准，必须逐项扫清五类假绿缺陷：
    - **① 半截迁移**：是否只改了被测试覆盖的调用点，而同类旧调用点/旧分支仍遗留未齐步更新？
-   - **② 薄壳绕路**：是否为了凑合过测，在旧抽象外硬套一层胶水函数或兼容开关，而不是理顺根源抽象？
+   - **② 薄壳绕路**：是否为了凑合过测，在旧抽象外硬套一层胶水函数或兼容开关，或为迁就旧测试在生产代码塞条件开关，而不是理顺根源抽象？需求契约主动变更时应同步更新陈旧测试，禁止生产兼容分支凑绿。
    - **③ 重复造轮子**：是否无视仓库已有工具/解析/校验原语，在局部重新实现了一套相似 helper？
    - **④ 不可达冗余防御与冷路径回归**：是否为不可达状态堆砌冗余兜底代码，或在测试未覆盖的冷路径引入静默回归？
    - **⑤ 弱化断言与漏报副作用**：是否删改/放宽既有测试断言来凑绿，或在工作区外改动配置、环境、缓存等关键副作用动作却未在交接清单如实汇报？
@@ -53,7 +53,7 @@
    python3 scripts/wave_ops.py export-review --repo <repo> --baseline <baseline-sha> --out <tmp>/review-AB.md
    ```
 
-   高危并行双审追加 `--readonly-snapshot <tmp>/ro-snap-B`，审查者只读物理隔离镜像（自动阻断越界软链且不改外部文件权限），不碰 live worktree。
+   高危并行双审追加 `--readonly-snapshot <tmp>/ro-snap-B`（插件参数为 `readonlySnapshot: true`），使用唯一临时目录并以 sentinel 防误删；审查者只读物理隔离镜像（自动阻断越界软链且不改外部文件权限），不碰 live worktree。
 2. 审后与提交前双验零漂移：
 
    ```text
@@ -97,7 +97,7 @@
 ## 6. 护栏一进一出、账本收口与交付报告
 
 - **护栏一进一出**：能写成测试、lint、架构边界检查、死代码扫描或打包防泄漏门禁的，直接固化进目标仓自动化门禁；无法脚本化的精炼写入目标仓 `AGENTS.md` / `CLAUDE.md`，**同时删掉**已升级或过时的旧条目，业务细则不回灌污染本通用 Skill。
-- **归档、盲审口径与 checkpoint**：每波原子提交后立刻 `archive_agent`，同步 `ledger emit-paseo-metadata` / `update_workspace`（或由 `paseo-wave-cockpit` 自动同步）。账本 `findings.{p0,p1}` 严格表示**当前未清硬伤**（提交与 `full-stop` 必须清零），历史拦截统一由 `add-reviewer` 记录（传 `p0/p1/p2` 与 `verdict`，如 `"1 P0, 5 P1"` 或 `"LGTM"`，带终态 `verdict` 时自动置 `status: "done"`，避免丢失拦截数或卡在 `running`）。每波提交前至少落盘 1 条关联当前树的真实命令验证（按耗时分流，**重型/流式测试优先 `--verified-cmd --exit-code` 补录**，`<30s` 快测用 `--run` 走缓存，且均支持 `--expected-tree <TREE_B>` 防止在漂移树上误跑验证）：
+- **归档、盲审口径与 checkpoint**：每波原子提交后立刻 `archive_agent`，同步 `ledger emit-paseo-metadata` / `update_workspace`（或由 `paseo-wave-cockpit` 自动同步）。账本 `findings.{p0,p1}` 严格表示**当前未清硬伤**（提交与 `full-stop` 必须清零），历史拦截统一由 `add-reviewer --round {initial,delta}` 记录（传 `p0/p1/p2` 与 `verdict`，如 `"1 P0, 5 P1"` 或 `"LGTM"`，带终态 `verdict` 时自动置 `status: "done"`，避免丢失拦截数或卡在 `running`）。每波提交前至少落盘 1 条关联当前树的真实命令验证（按耗时分流，**重型/流式测试优先 `--verified-cmd --exit-code` 补录**，`<30s` 快测用 `--run` 走缓存，且均支持 `--expected-tree <TREE_B>` 防止在漂移树上误跑验证）：
 
   ```text
   # 重型构建/需实时看流式输出的验证（>30s Rust/Swift/E2E 首选），跑完后 1 秒补录真实退出码（禁把 null 充当已验真）：
@@ -106,5 +106,5 @@
   python3 scripts/wave_ops.py ledger checkpoint --wave-id W1 --expected-tree <TREE_B> --run "<cmd>" --note "<summary>"
   ```
 
-  有插件时优先走 `wave_run_ops(action:"checkpoint", waveId, expectedTree, verifiedCmd + exitCode | runCmd, note)`；核对退出码、耗时、摘要、缓存命中与 `cacheKey`（需要强制重跑加 `--no-cache`）。
+  有插件时优先走 `wave_run_ops(action:"checkpoint", waveId, expectedTree, verifiedCmd + exitCode | runCmd, note)`；`checkpoint --run` 运行后必须重采样树，发现漂移即失败并驱逐验证缓存；核对退出码、耗时、摘要、缓存命中与 `cacheKey`（需要强制重跑加 `--no-cache`）。
 - **交接报告**：严守**理性实证与对话自明铁律**，报告分支与基线、账本与回收状态、同口径性能前后原始数据、`R1..Rn` 与反假绿闭环、审查与返工轮次、护栏增删、全量门禁与真实入口体验、产物运行方式、PR 预检草稿及 `full-stop` 状态（确认未合 `main`、未推远端、未自建 PR、未改 `.agent-memory/`）。
