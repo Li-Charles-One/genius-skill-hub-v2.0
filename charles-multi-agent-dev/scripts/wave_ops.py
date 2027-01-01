@@ -725,6 +725,10 @@ def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
     for field in ("orchestrator", "health", "activeRun", "extreme", "uiApproval"):
         if field in data and data[field] is not None and not isinstance(data[field], dict):
             raise ValueError(f"Corrupt ledger: {field} must be an object")
+    active_run = data.get("activeRun")
+    if isinstance(active_run, dict) and "lastHeartbeatNote" in active_run:
+        if active_run["lastHeartbeatNote"] is not None and not isinstance(active_run["lastHeartbeatNote"], str):
+            raise ValueError("Corrupt ledger: activeRun.lastHeartbeatNote must be a string or null")
     if data.get("ownerWorkspaceId") is not None and not isinstance(data.get("ownerWorkspaceId"), str):
         raise ValueError("Corrupt ledger: ownerWorkspaceId must be a string")
     if data.get("waves") is not None:
@@ -2168,7 +2172,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "agentId": agent_id, "workspaceId": args.workspace_id, "startTree": snap["tree"],
                 "policy": policy,
                 "deadlineAt": deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                "lastHeartbeatAt": utc_now(), "state": "running", "lastError": None,
+                "lastHeartbeatAt": utc_now(), "lastHeartbeatNote": None,
+                "state": "running", "lastError": None,
             }
             data["activeRun"] = run
             if wave.get("status") != "repairing":
@@ -2245,7 +2250,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 active["lastHeartbeatAt"] = utc_now()
                 active["graceExtensions"] = int(active.get("graceExtensions", 0) or 0) + 1
                 if args.note is not None:
-                    wave["nextAction"] = args.note
+                    active["lastHeartbeatNote"] = args.note
                 _set_health(data, heartbeat=True)
                 _save_ledger_unlocked(ledger_path, data)
                 print(json.dumps({"ok": True, "expired": False, "extended": True, "activeRun": active}, ensure_ascii=False, indent=2))
@@ -2261,7 +2266,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             else:
                 active["lastHeartbeatAt"] = utc_now()
                 if args.note is not None:
-                    wave["nextAction"] = args.note
+                    active["lastHeartbeatNote"] = args.note
             if expired:
                 _reduce_ledger_status(data)
             _set_health(data, heartbeat=not expired)
@@ -3455,6 +3460,16 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
                 repo=str(repo), file=str(rev_auto_ledger), run_action="start", wave_id="W1",
                 agent_id="exec_grace", workspace_id="wks_ra", timeout_sec=60, next_action="compile", force=False,
             )) == 0
+        started_active = load_ledger(rev_auto_ledger)["activeRun"]
+        assert "lastHeartbeatNote" in started_active and started_active["lastHeartbeatNote"] is None
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert cmd_run(argparse.Namespace(
+                repo=str(repo), file=str(rev_auto_ledger), run_action="heartbeat",
+                run_id=None, note="still compiling", extend_sec=None,
+            )) == 0
+        non_extend_hb = load_ledger(rev_auto_ledger)
+        assert non_extend_hb["activeRun"]["lastHeartbeatNote"] == "still compiling"
+        assert _find_wave(non_extend_hb, "W1")["nextAction"] == "compile"
         with _ledger_lock(rev_auto_ledger):
             gd = load_ledger(rev_auto_ledger)
             gd["activeRun"]["deadlineAt"] = "2000-01-01T00:00:00Z"
@@ -3468,7 +3483,14 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         ext_hb = json.loads(ext_hb_buf.getvalue())
         assert ext_hb["extended"] is True and ext_hb["expired"] is False
         assert ext_hb["activeRun"]["graceExtensions"] == 1
+        assert ext_hb["activeRun"]["lastHeartbeatNote"] == "grace granted"
+        assert _find_wave(load_ledger(rev_auto_ledger), "W1")["nextAction"] == "compile"
         assert _parse_iso(ext_hb["activeRun"]["deadlineAt"]) > dt.datetime.now(dt.timezone.utc)
+        legacy_hb_ledger = root / "legacy-heartbeat-ledger.json"
+        legacy_hb_data = json.loads(json.dumps(load_ledger(rev_auto_ledger)))
+        legacy_hb_data["activeRun"].pop("lastHeartbeatNote", None)
+        legacy_hb_ledger.write_text(json.dumps(legacy_hb_data), encoding="utf-8")
+        assert load_ledger(legacy_hb_ledger)["activeRun"]["state"] == "running"
         results.append({"test": "checkpoint_expected_tree_and_heartbeat_grace_extension", "passed": True})
 
         # 30. Monorepo subdirectory lockfiles (Cargo.lock / Package.resolved) invalidate verification cache.
@@ -3945,6 +3967,8 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
             {"waves": "bad"},
             {"waves": ["bad"]},
             {"activeRun": "bad"},
+            {"activeRun": {"lastHeartbeatNote": 123}},
+            {"activeRun": {"lastHeartbeatNote": True}},
             {"extreme": []},
             {"ownerWorkspaceId": 123},
         ]
