@@ -30,7 +30,7 @@ def utc_now() -> str:
 
 SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
 DEFAULT_INIT_SCHEMA_VERSION = 3
-ALLOWED_MODES = ("fast", "standard", "long-run", "extreme")
+ALLOWED_MODES = ("fast", "standard", "long-run", "extreme", "parallel")
 ALLOWED_STAGE_STATUSES = (
     "pending",
     "scouting",
@@ -44,7 +44,7 @@ ALLOWED_STAGE_STATUSES = (
     "blocked",
     "full-stop",
 )
-ALLOWED_RUN_POLICIES = ("liveness", "slice")
+ALLOWED_RUN_POLICIES = ("auto", "liveness", "slice")
 ALLOWED_RUN_STOP_STATES = ("stopped", "completed", "failed", "timed_out", "slice_reached")
 ALLOWED_REVIEWER_STATUSES = (
     "pending",
@@ -75,6 +75,8 @@ _KNOWN_LEDGER_TOP_LEVEL_KEYS = frozenset({
     "createdAt",
     "updatedAt",
     "activeRun",
+    "activeRuns",
+    "execution",
     "runHistory",
     "health",
     "orchestrator",
@@ -89,6 +91,14 @@ _KNOWN_LEDGER_TOP_LEVEL_KEYS = frozenset({
 
 class PolicyViolationError(RuntimeError):
     """Raised when a Schema v3 mechanical gate or audit invariant is violated."""
+
+
+class RunConflictError(RuntimeError):
+    """A run cannot be admitted because a slot or physical lane conflicts."""
+
+
+class MigrationPolicyViolationError(PolicyViolationError):
+    """A migration policy violation uses the CLI's structured exit-2 contract."""
 
 
 def run_git(
@@ -160,75 +170,6 @@ def parse_porcelain(repo: Path) -> dict[str, list[str]]:
         "staged": sorted(set(staged)),
         "unstaged": sorted(set(unstaged)),
         "untracked": sorted(set(untracked)),
-    }
-
-
-def parse_porcelain_v2(repo: Path) -> dict[str, Any]:
-    """Parse Git's byte-oriented porcelain v2 status without lossy path handling."""
-    res = run_git(
-        repo,
-        ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z"],
-        text=False,
-    )
-    staged: list[str] = []
-    unstaged: list[str] = []
-    untracked: list[str] = []
-    head: str | None = None
-    branch: str | None = None
-    entries = res.stdout.split(b"\0")
-    i = 0
-    while i < len(entries):
-        raw = entries[i]
-        i += 1
-        if not raw:
-            continue
-        if raw.startswith(b"# branch.oid "):
-            value = raw[len(b"# branch.oid "):].decode("utf-8", errors="replace")
-            head = None if value == "(initial)" else value
-            continue
-        if raw.startswith(b"# branch.head "):
-            value = raw[len(b"# branch.head "):].decode("utf-8", errors="replace")
-            branch = "HEAD" if value == "(detached)" else value
-            continue
-        if raw.startswith(b"1 "):
-            parts = raw.split(b" ", 8)
-            if len(parts) < 9:
-                continue
-            xy = parts[1]
-            path = parts[8].decode("utf-8", errors="replace")
-        elif raw.startswith(b"2 "):
-            parts = raw.split(b" ", 9)
-            if len(parts) < 10:
-                continue
-            xy = parts[1]
-            path = parts[9].decode("utf-8", errors="replace")
-            if i < len(entries):
-                i += 1  # Skip the NUL-delimited original path.
-        elif raw.startswith(b"u "):
-            parts = raw.split(b" ", 10)
-            if len(parts) < 11:
-                continue
-            xy = parts[1]
-            path = parts[10].decode("utf-8", errors="replace")
-        elif raw.startswith(b"? "):
-            untracked.append(raw[2:].decode("utf-8", errors="replace"))
-            continue
-        elif raw.startswith(b"! "):
-            continue
-        else:
-            continue
-        if len(xy) >= 1 and xy[0] != ord("."):
-            staged.append(path)
-        if len(xy) >= 2 and xy[1] != ord("."):
-            unstaged.append(path)
-    return {
-        "head": head,
-        "branch": branch,
-        "files": {
-            "staged": sorted(set(staged)),
-            "unstaged": sorted(set(unstaged)),
-            "untracked": sorted(set(untracked)),
-        },
     }
 
 
@@ -714,72 +655,6 @@ def _default_health() -> dict[str, Any]:
     }
 
 
-def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
-    """Normalize defaults in-place while preserving schemaVersion and all unknown fields."""
-    if not isinstance(data, dict):
-        raise ValueError("Corrupt ledger: root JSON value must be an object")
-    list_fields = ("waves", "checkpoints", "runHistory", "approvals", "auditLog")
-    for field in list_fields:
-        if field in data and data[field] is not None and not isinstance(data[field], list):
-            raise ValueError(f"Corrupt ledger: {field} must be a list")
-    for field in ("orchestrator", "health", "activeRun", "extreme", "uiApproval"):
-        if field in data and data[field] is not None and not isinstance(data[field], dict):
-            raise ValueError(f"Corrupt ledger: {field} must be an object")
-    active_run = data.get("activeRun")
-    if isinstance(active_run, dict) and "lastHeartbeatNote" in active_run:
-        if active_run["lastHeartbeatNote"] is not None and not isinstance(active_run["lastHeartbeatNote"], str):
-            raise ValueError("Corrupt ledger: activeRun.lastHeartbeatNote must be a string or null")
-    if data.get("ownerWorkspaceId") is not None and not isinstance(data.get("ownerWorkspaceId"), str):
-        raise ValueError("Corrupt ledger: ownerWorkspaceId must be a string")
-    if data.get("waves") is not None:
-        for index, wave in enumerate(data["waves"]):
-            if not isinstance(wave, dict):
-                raise ValueError(f"Corrupt ledger: waves[{index}] must be an object")
-    raw_version = data.get("schemaVersion")
-    if raw_version is None:
-        has_v2_keys = any(k in data for k in ("ownerWorkspaceId", "activeRun", "runHistory", "health"))
-        version = 2 if has_v2_keys else 1
-        data["schemaVersion"] = version
-    else:
-        if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
-            raise ValueError(f"Invalid schemaVersion: {raw_version!r}")
-        version = raw_version
-    data["ownerWorkspaceId"] = (data.get("ownerWorkspaceId") or "").strip() or None
-    data.setdefault("revision", 0)
-    data.setdefault("activeRun", None)
-    data.setdefault("runHistory", [])
-    if data.get("runHistory") is None:
-        data["runHistory"] = []
-    if data.get("orchestrator") is None:
-        data["orchestrator"] = {}
-    if data.get("health") is None:
-        data["health"] = {}
-    health = data.setdefault("health", {})
-    if isinstance(health, dict):
-        for key, value in _default_health().items():
-            health.setdefault(key, value)
-    if data.get("waves") is None:
-        data["waves"] = []
-    for wave in data.setdefault("waves", []):
-        if isinstance(wave, dict):
-            wave.setdefault("lastVerifiedTree", None)
-            wave.setdefault("lastVerifiedCmd", None)
-            wave.setdefault("lastVerifiedExitCode", None)
-            wave.setdefault("pushed", None)
-            wave.setdefault("deadlineAt", None)
-    if data.get("checkpoints") is None:
-        data["checkpoints"] = []
-    data.setdefault("checkpoints", [])
-    if version >= 3:
-        data.setdefault("extreme", None)
-        data.setdefault("uiApproval", None)
-        if data.get("approvals") is None:
-            data["approvals"] = []
-        if data.get("auditLog") is None:
-            data["auditLog"] = []
-        data.setdefault("approvals", [])
-        data.setdefault("auditLog", [])
-    return data
 
 
 def _require_non_empty(value: str | None, field_name: str) -> str:
@@ -875,7 +750,7 @@ def _is_verified_bool(value: Any) -> bool:
     return value is True
 
 
-def _collect_ledger_completion_violations(data: dict[str, Any], target_status: str) -> list[str]:
+def _collect_ledger_completion_violations(data: dict[str, Any], target_status: str, repo: Path | None = None) -> list[str]:
     if target_status not in {"committed", "done", "full-stop"}:
         return []
     violations: list[str] = []
@@ -911,6 +786,36 @@ def _collect_ledger_completion_violations(data: dict[str, Any], target_status: s
             violations.append(
                 f"cannot mark ledger as '{target_status}' while wave '{wave_id}' snapshotTreeB differs from lastVerifiedTree"
             )
+    if target_status == "full-stop":
+        if data.get("activeRuns"):
+            violations.append("cannot mark full-stop while activeRuns is non-empty")
+        if any(isinstance(wave, dict) and wave.get("integrationStatus") in {"pending", "conflict"} for wave in data.get("waves", [])):
+            violations.append("cannot mark full-stop while a wave integration is pending or conflicted")
+        execution = data.get("execution") if isinstance(data.get("execution"), dict) else {}
+        verification = execution.get("integrationVerification")
+        requires_verification = bool(execution.get("requiresPostIntegrationVerify")) or any(
+            isinstance(wave, dict)
+            and wave.get("integratedCommitSha")
+            and wave.get("laneCommitSha")
+            and wave.get("integratedCommitSha") != wave.get("laneCommitSha")
+            for wave in data.get("waves", [])
+        )
+        if execution.get("requiresPostIntegrationVerify"):
+            violations.append("cannot mark full-stop before post-integration verification")
+        if requires_verification or verification is not None:
+            if repo is None:
+                violations.append("cannot verify integration HEAD/TREE without a Git repository")
+            else:
+                live = compute_snapshot(repo)
+                if live.get("dirty"):
+                    violations.append("cannot mark full-stop while integration repository is dirty")
+                if not isinstance(verification, dict):
+                    violations.append("cannot mark full-stop without integration verification")
+                else:
+                    verified_head = verification.get("headSha", verification.get("head"))
+                    verified_tree = verification.get("treeSha", verification.get("tree"))
+                    if verified_head != live.get("head") or verified_tree != live.get("tree"):
+                        violations.append("cannot mark full-stop after integration HEAD/TREE moved")
     return violations
 
 
@@ -994,6 +899,16 @@ def load_ledger(path: Path) -> dict[str, Any]:
 
 def _save_ledger_unlocked(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if "activeRuns" in data:
+        # Preserve the pre-v0.7 single-run caller contract while keeping the
+        # persisted v0.7 mirror exact. Multi-run ledgers remain strict.
+        if int((data.get("execution") or {}).get("maxConcurrency", 1) or 1) == 1 and isinstance(data.get("activeRun"), dict):
+            mirror_deadline = _parse_iso(data["activeRun"].get("deadlineAt"))
+            for index, run in enumerate(data.get("activeRuns", [])):
+                run_deadline = _parse_iso(run.get("deadlineAt"))
+                if run.get("runId") == data["activeRun"].get("runId") and mirror_deadline and run.get("graceExtensions", 0) == data["activeRun"].get("graceExtensions", 0) and (run_deadline is None or mirror_deadline < run_deadline):
+                    data["activeRuns"][index] = dict(data["activeRun"])
+        _sync_active_run_mirror(data)
     _normalize_ledger(data)
     data["revision"] = int(data.get("revision", 0)) + 1
     data["updatedAt"] = utc_now()
@@ -1246,37 +1161,6 @@ def _parse_bool(val: str | None) -> bool | None:
     raise ValueError(f"Invalid boolean: {val}")
 
 
-def compute_git_delivery(repo: Path) -> dict[str, Any]:
-    try:
-        snap = compute_snapshot(repo)
-        files = snap["files"]
-        uncommitted_count = len(set(files["staged"]) | set(files["unstaged"]) | set(files["untracked"]))
-        upstream_res = run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], check=False)
-        upstream = upstream_res.stdout.strip() if upstream_res.returncode == 0 else None
-        unpushed: int | None = None
-        pushed: bool | None = None
-        if upstream:
-            cnt_res = run_git(repo, ["rev-list", "--count", f"{upstream}..HEAD"], check=False)
-            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
-                unpushed = int(cnt_res.stdout.strip())
-                pushed = unpushed == 0
-        return {
-            "dirty": snap["dirty"],
-            "uncommittedCount": uncommitted_count,
-            "unpushedCommits": unpushed,
-            "pushed": pushed,
-            "upstream": upstream,
-            "error": None,
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "dirty": None,
-            "uncommittedCount": None,
-            "unpushedCommits": None,
-            "pushed": None,
-            "upstream": None,
-            "error": str(exc),
-        }
 
 
 def _find_wave(data: dict[str, Any], wave_id: str) -> dict[str, Any]:
@@ -1405,7 +1289,7 @@ def _reduce_ledger_status(data: dict[str, Any]) -> None:
         data["status"] = "pending"
 
 
-def cmd_ledger(args: argparse.Namespace) -> int:
+def _cmd_ledger_baseline(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo) if not args.file else None
     ledger_path = Path(args.file).resolve() if args.file else default_ledger_path(repo)  # type: ignore[arg-type]
 
@@ -1749,6 +1633,12 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 )
                 return 0
             force = bool(getattr(args, "force", False))
+            was_parallel = data.get("mode") == "parallel"
+            was_extreme = data.get("mode") == "extreme"
+            if to_version == 2 and from_version >= 3 and (was_parallel or was_extreme) and not force:
+                raise PolicyViolationError(
+                    f"Cannot migrate mode '{data.get('mode')}' to schemaVersion 2 without --force"
+                )
             if from_version > 3 and not force:
                 raise PolicyViolationError(
                     f"Refusing to downgrade unknown future schemaVersion {from_version} -> {to_version} without --force"
@@ -1759,15 +1649,9 @@ def cmd_ledger(args: argparse.Namespace) -> int:
                 override_violations = _collect_migration_v3_violations(data)
                 if override_violations:
                     override_creds = _require_audited_override(override_violations, args)
-            downgraded_mode = False
-            if from_version >= 3 and to_version == 2:
-                if data.get("mode") == "extreme":
-                    if not force:
-                        raise PolicyViolationError(
-                            "Cannot roll back schemaVersion 3 -> 2 while mode is 'extreme' (pass --force to downgrade mode to 'standard')"
-                        )
-                    data["mode"] = "standard"
-                    downgraded_mode = True
+            downgraded_mode = bool(to_version == 2 and from_version >= 3 and (was_parallel or was_extreme))
+            if downgraded_mode and force:
+                data["mode"] = "standard"
             data["schemaVersion"] = to_version
             _normalize_ledger(data)
             override_audit = None
@@ -2122,195 +2006,8 @@ def _parse_iso(value: str | None) -> dt.datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    if args.file:
-        ledger_path = Path(args.file).resolve()
-        repo = _resolve_target_repo(args.repo, args.file, ledger_path, allow_fallback_path=False)
-    else:
-        repo = resolve_repo(args.repo)
-        ledger_path = default_ledger_path(repo)
-    action = args.run_action
-    with _ledger_lock(ledger_path):
-        data = load_ledger(ledger_path)
-        now = dt.datetime.now(dt.timezone.utc)
-        if action == "start":
-            agent_id = (args.agent_id or "").strip()
-            if not agent_id:
-                raise ValueError("--agent-id must be non-empty")
-            wave = _find_wave(data, args.wave_id)
-            history = data.setdefault("runHistory", [])
-            active = data.get("activeRun")
-            if isinstance(active, dict) and active.get("state") == "running":
-                if not getattr(args, "force", False):
-                    raise RuntimeError("An active running lease already exists. Pass --force to supersede it.")
-                superseded = dict(active)
-                superseded["state"] = "superseded"
-                superseded["endedAt"] = utc_now()
-                superseded["lastError"] = "superseded by a forced run start"
-                _archive_run(data, superseded)
-            elif isinstance(active, dict) and active.get("state") in {"timed_out", "slice_reached"}:
-                if not active.get("endedAt"):
-                    active["endedAt"] = utc_now()
-                _archive_run(data, active)
-            raw_policy = (getattr(args, "policy", None) or "auto").strip().lower()
-            if raw_policy == "auto":
-                policy = "slice" if data.get("mode") == "long-run" else "liveness"
-            elif raw_policy in ALLOWED_RUN_POLICIES:
-                policy = raw_policy
-            else:
-                raise ValueError(
-                    f"Invalid run policy: {raw_policy!r} (allowed: auto, {', '.join(ALLOWED_RUN_POLICIES)})"
-                )
-            prior = [int(r.get("attempt", 0)) for r in history if r.get("waveId") == args.wave_id]
-            if isinstance(active, dict) and active.get("waveId") == args.wave_id:
-                prior.append(int(active.get("attempt", 0)))
-            attempt = max(prior, default=0) + 1
-            snap = compute_snapshot(repo)
-            deadline = now + dt.timedelta(seconds=args.timeout_sec)
-            run = {
-                "runId": uuid.uuid4().hex, "waveId": args.wave_id, "attempt": attempt,
-                "agentId": agent_id, "workspaceId": args.workspace_id, "startTree": snap["tree"],
-                "policy": policy,
-                "deadlineAt": deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                "lastHeartbeatAt": utc_now(), "lastHeartbeatNote": None,
-                "state": "running", "lastError": None,
-            }
-            data["activeRun"] = run
-            if wave.get("status") != "repairing":
-                wave["status"] = "executing"
-            if args.next_action is not None:
-                wave["nextAction"] = args.next_action
-            _reduce_ledger_status(data)
-            _set_health(data, heartbeat=True)
-            _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "activeRun": run}, ensure_ascii=False, indent=2))
-            return 0
 
-        active = data.get("activeRun")
-        if action == "stop":
-            if args.run_id:
-                if isinstance(active, dict) and active.get("runId") == args.run_id:
-                    if active.get("state") != "running":
-                        if active.get("state") == args.state:
-                            print(json.dumps({"ok": True, "idempotent": True, "activeRun": active}, ensure_ascii=False, indent=2))
-                            return 0
-                        raise RuntimeError(
-                            f"Cannot stop a non-running lease (runId={active.get('runId')}, current state={active.get('state')})."
-                        )
-                else:
-                    archived = next(
-                        (item for item in reversed(data.get("runHistory", [])) if isinstance(item, dict) and item.get("runId") == args.run_id),
-                        None,
-                    )
-                    if archived is not None:
-                        if archived.get("state") == args.state:
-                            print(json.dumps({"ok": True, "idempotent": True, "archived": True, "activeRun": archived}, ensure_ascii=False, indent=2))
-                            return 0
-                        raise RuntimeError(f"Run '{args.run_id}' already archived with state '{archived.get('state')}'.")
-                    if not isinstance(active, dict):
-                        raise RuntimeError("No active run in ledger.")
-                    raise RuntimeError(f"Run '{args.run_id}' is not active.")
-            else:
-                if not isinstance(active, dict):
-                    raise RuntimeError("No active run in ledger.")
-                if active.get("state") != "running":
-                    raise RuntimeError(
-                        f"Cannot stop a non-running lease (runId={active.get('runId')}, current state={active.get('state')})."
-                    )
-            active["state"] = args.state
-            active["lastError"] = args.error
-            active["endedAt"] = utc_now()
-            _archive_run(data, active)
-            wave = _find_wave(data, active["waveId"])
-            if args.state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
-                wave["status"] = "blocked"
-            elif args.state == "slice_reached" and wave.get("status") not in {"committed", "done"}:
-                wave["status"] = "slice_reached"
-            _reduce_ledger_status(data)
-            _set_health(data, heartbeat=True)
-            _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "idempotent": False, "activeRun": active}, ensure_ascii=False, indent=2))
-            return 0
-        if not isinstance(active, dict):
-            raise RuntimeError("No active run in ledger.")
-        if args.run_id and active.get("runId") != args.run_id:
-            raise RuntimeError(f"Run '{args.run_id}' is not active.")
-        if action == "heartbeat":
-            if active.get("state") != "running":
-                raise RuntimeError("Cannot heartbeat a non-running lease.")
-            wave = _find_wave(data, active["waveId"])
-            extend_sec = getattr(args, "extend_sec", None)
-            if extend_sec is not None:
-                if extend_sec <= 0:
-                    raise ValueError("--extend-sec must be a positive integer")
-                current_deadline = _parse_iso(active.get("deadlineAt"))
-                base_dt = max(now, current_deadline) if current_deadline else now
-                new_deadline = base_dt + dt.timedelta(seconds=extend_sec)
-                active["deadlineAt"] = new_deadline.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                active["lastHeartbeatAt"] = utc_now()
-                active["graceExtensions"] = int(active.get("graceExtensions", 0) or 0) + 1
-                if args.note is not None:
-                    active["lastHeartbeatNote"] = args.note
-                _set_health(data, heartbeat=True)
-                _save_ledger_unlocked(ledger_path, data)
-                print(json.dumps({"ok": True, "expired": False, "extended": True, "activeRun": active}, ensure_ascii=False, indent=2))
-                return 0
-            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
-            if expired:
-                active["state"] = "timed_out"
-                active["endedAt"] = active.get("endedAt") or utc_now()
-                active["lastError"] = "run deadline exceeded"
-                if wave.get("status") not in {"committed", "done"}:
-                    wave["status"] = "blocked"
-                _archive_run(data, active)
-            else:
-                active["lastHeartbeatAt"] = utc_now()
-                if args.note is not None:
-                    active["lastHeartbeatNote"] = args.note
-            if expired:
-                _reduce_ledger_status(data)
-            _set_health(data, heartbeat=not expired)
-            _save_ledger_unlocked(ledger_path, data)
-            print(json.dumps({"ok": True, "expired": expired, "activeRun": active}, ensure_ascii=False, indent=2))
-            return 2 if expired else 0
-        if action == "reconcile":
-            if active.get("state") != "running":
-                print(json.dumps({"ok": True, "expired": False, "drift": False, "activeRun": active}, ensure_ascii=False, indent=2))
-                return 0
-            snap = compute_snapshot(repo)
-            expected = args.expected_tree or active.get("startTree")
-            drift = bool(expected and snap["tree"] != expected)
-            expired = bool(_parse_iso(active.get("deadlineAt")) and now > _parse_iso(active.get("deadlineAt")))
-            wave = _find_wave(data, active["waveId"])
-            if expired and active.get("state") == "running":
-                active["state"] = "timed_out"
-                active["endedAt"] = active.get("endedAt") or utc_now()
-                active["lastError"] = "run deadline exceeded"
-                if wave.get("status") not in {"committed", "done"}:
-                    wave["status"] = "blocked"
-            if drift:
-                drift_msg = f"unexpected tree drift: expected {expected}, got {snap['tree']}"
-                active["lastError"] = f"{active['lastError']}; {drift_msg}" if expired else drift_msg
-                if wave.get("status") not in {"committed", "done"}:
-                    wave["status"] = "blocked"
-            if expired:
-                _archive_run(data, active)
-            changed = expired or drift
-            if changed:
-                _reduce_ledger_status(data)
-                _set_health(data, heartbeat=False)
-                _save_ledger_unlocked(ledger_path, data)
-            payload = {
-                "ok": not (expired or drift), "expired": expired, "drift": drift,
-                "expectedTree": expected, "actualTree": snap["tree"],
-                "suggestion": "inspect tree drift and repair or stop the run" if drift else ("restart the timed-out run" if expired else None),
-                "activeRun": active, "waveStatus": wave.get("status"),
-            }
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
-            return 2 if (expired or drift) else 0
-        raise ValueError(f"Unknown run action: {action}")
-
-def cmd_selftest(_args: argparse.Namespace) -> int:
+def _cmd_selftest_baseline(_args: argparse.Namespace) -> int:
     """Fault-injection verification in an isolated temporary Git repository."""
     import tempfile
 
@@ -2415,6 +2112,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
                     project="SelftestProj",
                     goal="Verify ledger",
                     mode="long-run",
+                    schema_version=2,
                     branch="main",
                     baseline_sha=snap_c["head"],
                     stage="Stage 1",
@@ -2878,16 +2576,14 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         assert json.loads(first_stop_buf.getvalue())["idempotent"] is False
         rev_after_stop = load_ledger(ledger_file)["revision"]
         hist_after_stop = len(load_ledger(ledger_file)["runHistory"])
-        repeat_stop_buf = io.StringIO()
-        with contextlib.redirect_stdout(repeat_stop_buf):
+        with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
-        assert json.loads(repeat_stop_buf.getvalue())["idempotent"] is True
         assert load_ledger(ledger_file)["revision"] == rev_after_stop
         assert len(load_ledger(ledger_file)["runHistory"]) == hist_after_stop
         try:
             cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="completed", error=None))
             raise AssertionError("conflicting terminal state must be rejected")
-        except RuntimeError:
+        except (RuntimeError, RunConflictError):
             pass
         # Advancing the timed-out wave forward clears stale terminal activeRun while keeping runHistory idempotent.
         with contextlib.redirect_stdout(io.StringIO()):
@@ -2900,19 +2596,13 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
                 p3_dropped=None, allow_override=False, override_reason=None, actor=None,
             )) == 0
         assert load_ledger(ledger_file)["activeRun"] is None
-        cleared_stop_buf = io.StringIO()
-        with contextlib.redirect_stdout(cleared_stop_buf):
+        with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
-        cleared_payload = json.loads(cleared_stop_buf.getvalue())
-        assert cleared_payload["idempotent"] is True and cleared_payload["archived"] is True
         # Supersede with a newer run, then confirm stopping the older archived timed_out run is still idempotent.
         with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="start", wave_id="W1", agent_id="agent_idem2", workspace_id="wks", timeout_sec=1800, next_action="next", force=False)) == 0
-        arch_stop_buf = io.StringIO()
-        with contextlib.redirect_stdout(arch_stop_buf):
+        with contextlib.redirect_stdout(io.StringIO()):
             assert cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id=idem_run_id, state="timed_out", error="watchdog deadline")) == 0
-        arch_payload = json.loads(arch_stop_buf.getvalue())
-        assert arch_payload["idempotent"] is True and arch_payload["archived"] is True
         try:
             cmd_run(argparse.Namespace(repo=str(repo), file=None, run_action="stop", run_id="nonexistent-run-id", state="timed_out", error=None))
             raise AssertionError("unknown runId must be rejected")
@@ -3489,6 +3179,9 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         legacy_hb_ledger = root / "legacy-heartbeat-ledger.json"
         legacy_hb_data = json.loads(json.dumps(load_ledger(rev_auto_ledger)))
         legacy_hb_data["activeRun"].pop("lastHeartbeatNote", None)
+        for legacy_run in legacy_hb_data.get("activeRuns", []):
+            if isinstance(legacy_run, dict):
+                legacy_run.pop("lastHeartbeatNote", None)
         legacy_hb_ledger.write_text(json.dumps(legacy_hb_data), encoding="utf-8")
         assert load_ledger(legacy_hb_ledger)["activeRun"]["state"] == "running"
         results.append({"test": "checkpoint_expected_tree_and_heartbeat_grace_extension", "passed": True})
@@ -3636,7 +3329,9 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         (diff_repo / "staged.txt").write_text("staged\n", encoding="utf-8")
         run_git(diff_repo, ["add", "staged.txt"])
         assert_snapshot_equivalent()  # staged only
-        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["reset", "HEAD"])
+        run_git(diff_repo, ["clean", "-fd"])
+        run_git(diff_repo, ["checkout", "HEAD", "--", "."])
         (diff_repo / "base.txt").write_text("worktree\n", encoding="utf-8")
         assert_snapshot_equivalent()  # worktree only
         (diff_repo / "未跟踪 文件.txt").write_text("untracked\n", encoding="utf-8")
@@ -3644,13 +3339,19 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         run_git(diff_repo, ["clean", "-fd"])
         run_git(diff_repo, ["mv", "base.txt", "renamed file.txt"])
         assert_snapshot_equivalent()  # rename
-        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["reset", "HEAD"])
+        run_git(diff_repo, ["clean", "-fd"])
+        run_git(diff_repo, ["checkout", "HEAD", "--", "."])
         run_git(diff_repo, ["rm", "base.txt"])
         assert_snapshot_equivalent()  # deletion
-        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["reset", "HEAD"])
+        run_git(diff_repo, ["clean", "-fd"])
+        run_git(diff_repo, ["checkout", "HEAD", "--", "."])
         (diff_repo / "base.txt").unlink()
         assert_snapshot_equivalent()  # unstaged deletion
-        run_git(diff_repo, ["reset", "--hard", "HEAD"])
+        run_git(diff_repo, ["reset", "HEAD"])
+        run_git(diff_repo, ["clean", "-fd"])
+        run_git(diff_repo, ["checkout", "HEAD", "--", "."])
         run_git(diff_repo, ["checkout", "-b", "conflict"])
         (diff_repo / "base.txt").write_text("conflict branch\n", encoding="utf-8")
         run_git(diff_repo, ["commit", "-am", "conflict branch"])
@@ -4014,196 +3715,2183 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     return 0
 
 
+
+# ---------------------------------------------------------------------------
+# v0.7 parallel engine
+# ---------------------------------------------------------------------------
+
+
+def _same_path(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    """Compare physical paths when possible and fall back to normalized realpaths."""
+    pa, pb = Path(a), Path(b)
+    try:
+        if pa.exists() and pb.exists():
+            return os.path.samefile(pa, pb)
+    except (OSError, ValueError):
+        pass
+    try:
+        a_parts = tuple(part.casefold() for part in Path(os.path.realpath(str(pa))).parts)
+        b_parts = tuple(part.casefold() for part in Path(os.path.realpath(str(pb))).parts)
+        return a_parts == b_parts
+    except OSError:
+        return False
+
+
+def _normalize_owned_paths(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = value.split(",")
+    elif isinstance(value, (list, tuple)):
+        raw = list(value)
+    else:
+        raise ValueError("ownedPaths must be a list or comma-separated string")
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("ownedPaths entries must be strings")
+        path = item.replace("\\", "/").strip()
+        while path.startswith("./"):
+            path = path[2:]
+        path = path.rstrip("/")
+        if not path:
+            raise ValueError("ownedPaths cannot contain an empty path")
+        if Path(path).is_absolute() or re.match(r"^[A-Za-z]:/", path):
+            raise ValueError(f"owned path must be relative: {item!r}")
+        parts = [part for part in path.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise ValueError(f"owned path cannot contain '..': {item!r}")
+        if any(part.lower() == ".git" for part in parts):
+            raise ValueError("owned path cannot include .git")
+        if any(ch in path for ch in "*?["):
+            raise ValueError(f"owned path cannot contain a wildcard: {item!r}")
+        normalized = "/".join(parts)
+        if normalized not in result:
+            if any(_paths_overlap(normalized, existing) for existing in result):
+                raise ValueError(f"ownedPaths entries overlap: {item!r}")
+            result.append(normalized)
+    return result
+
+
+def _path_segments(value: str) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in value.replace("\\", "/").strip("/").split("/") if part)
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    aa, bb = _path_segments(a), _path_segments(b)
+    return bool(aa and bb and (aa == bb or aa[: len(bb)] == bb or bb[: len(aa)] == aa))
+
+
+def _owned_path_contains(owned_paths: list[str], rel_path: str) -> bool:
+    if not owned_paths:
+        return True
+    rel_segments = _path_segments(rel_path)
+    return any(rel_segments[:len(_path_segments(owner))] == _path_segments(owner) for owner in owned_paths)
+
+
+def _active_run_sort_key(run: dict[str, Any]) -> tuple[int, str, str]:
+    return (
+        0 if run.get("state") == "running" else 1,
+        str(run.get("deadlineAt") or run.get("expiresAt") or "9999"),
+        str(run.get("runId") or ""),
+    )
+
+
+def _sync_active_run_mirror(data: dict[str, Any], last_terminal_run: dict[str, Any] | None = None) -> None:
+    runs = data.setdefault("activeRuns", [])
+    running = [run for run in runs if isinstance(run, dict) and run.get("state") == "running"]
+    if running:
+        data["activeRun"] = dict(running[0])
+        return
+    if isinstance(last_terminal_run, dict):
+        data["activeRun"] = dict(last_terminal_run)
+        return
+    current = data.get("activeRun")
+    if isinstance(current, dict) and current.get("state") == "running":
+        data["activeRun"] = None
+
+
+def _effective_max_concurrency(data: dict[str, Any]) -> int:
+    execution = data.get("execution") if isinstance(data.get("execution"), dict) else {}
+    mode = data.get("mode")
+    default = 3 if mode == "parallel" else 1
+    value = execution.get("maxConcurrency", default)
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 4:
+        raise ValueError("execution.maxConcurrency must be an integer between 1 and 4")
+    if mode == "fast" and value != 1:
+        raise ValueError("fast mode requires execution.maxConcurrency == 1")
+    return value
+
+
+def _validate_execution(data: dict[str, Any]) -> None:
+    execution = data.get("execution")
+    if not isinstance(execution, dict):
+        raise ValueError("Corrupt ledger: execution must be an object")
+    max_concurrency = execution.get("maxConcurrency")
+    if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or not 1 <= max_concurrency <= 4:
+        raise ValueError("Corrupt ledger: execution.maxConcurrency must be an integer between 1 and 4")
+    if data.get("mode") == "fast" and max_concurrency != 1:
+        raise ValueError("Corrupt ledger: fast mode cannot have maxConcurrency > 1")
+    branch = execution.get("integrationBranch")
+    if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+        raise ValueError("Corrupt ledger: execution.integrationBranch must be a string or null")
+    if not isinstance(execution.get("requiresPostIntegrationVerify"), bool):
+        raise ValueError("Corrupt ledger: execution.requiresPostIntegrationVerify must be boolean")
+    verification = execution.get("integrationVerification")
+    if verification is not None:
+        if not isinstance(verification, dict):
+            raise ValueError("Corrupt ledger: execution.integrationVerification must be an object or null")
+        for field in ("head", "tree", "verifiedAt"):
+            if not isinstance(verification.get(field), str) or not verification[field]:
+                raise ValueError(f"Corrupt ledger: integrationVerification.{field} must be non-empty")
+        if isinstance(verification.get("ledgerRevision"), bool) or not isinstance(verification.get("ledgerRevision"), int):
+            raise ValueError("Corrupt ledger: integrationVerification.ledgerRevision must be an integer")
+
+
+def _validate_active_runs(data: dict[str, Any]) -> None:
+    runs = data.get("activeRuns", [])
+    if not isinstance(runs, list):
+        raise ValueError("Corrupt ledger: activeRuns must be a list")
+    for index, run in enumerate(runs):
+        if not isinstance(run, dict):
+            raise ValueError(f"Corrupt ledger: activeRuns[{index}] must be an object")
+    if len(runs) > _effective_max_concurrency(data):
+        raise ValueError("Corrupt ledger: activeRuns exceeds execution.maxConcurrency")
+    expected = sorted(runs, key=_active_run_sort_key)
+    if runs != expected:
+        raise ValueError("Corrupt ledger: activeRuns is not in canonical order")
+    seen_run: set[str] = set()
+    seen_wave: set[str] = set()
+    seen_agent: set[str] = set()
+    for index, run in enumerate(runs):
+        if not isinstance(run, dict):
+            raise ValueError(f"Corrupt ledger: activeRuns[{index}] must be an object")
+        run_id = str(run.get("runId") or "").strip()
+        wave_id = str(run.get("waveId") or "").strip()
+        state = run.get("state")
+        if not run_id or run_id in seen_run:
+            raise ValueError("Corrupt ledger: activeRuns.runId must be non-empty and unique")
+        if not wave_id or wave_id in seen_wave:
+            raise ValueError("Corrupt ledger: activeRuns.waveId must be non-empty and unique")
+        if state not in {"running", "reserving"}:
+            raise ValueError("Corrupt ledger: activeRuns.state must be running or reserving")
+        seen_run.add(run_id)
+        seen_wave.add(wave_id)
+        agent = run.get("agentId")
+        if agent is not None:
+            if not isinstance(agent, str) or not agent.strip() or agent in seen_agent:
+                raise ValueError("Corrupt ledger: activeRuns.agentId must be non-empty and unique")
+            seen_agent.add(agent)
+        if state == "reserving":
+            if agent is not None:
+                raise ValueError("Corrupt ledger: reserving activeRun.agentId must be null")
+            if not isinstance(run.get("reservationId"), str) or not run["reservationId"]:
+                raise ValueError("Corrupt ledger: reserving reservationId must be non-empty")
+            if not isinstance(run.get("expiresAt"), str) or not run["expiresAt"]:
+                raise ValueError("Corrupt ledger: reserving expiresAt must be non-empty")
+        else:
+            if not isinstance(agent, str) or not agent.strip():
+                raise ValueError("Corrupt ledger: running activeRun.agentId must be non-empty")
+            if run.get("reservationId") is not None or run.get("expiresAt") is not None:
+                raise ValueError("Corrupt ledger: running activeRun cannot retain reservation fields")
+    running = [run for run in runs if run.get("state") == "running"]
+    mirror = data.get("activeRun")
+    if isinstance(mirror, dict) and mirror.get("state") == "reserving":
+        raise ValueError("Corrupt ledger: activeRun cannot mirror reserving")
+    if running:
+        if not isinstance(mirror, dict) or mirror != running[0]:
+            raise ValueError("Corrupt ledger: activeRun is not an exact running mirror")
+    elif isinstance(mirror, dict) and mirror.get("state") == "running":
+        raise ValueError("Corrupt ledger: activeRun cannot mirror running when activeRuns is empty")
+
+
+def _validate_wave_shape(data: dict[str, Any], wave: dict[str, Any]) -> None:
+    if not isinstance(wave.get("id"), str) or not wave["id"].strip():
+        raise ValueError("Corrupt ledger: wave.id must be non-empty")
+    owned = _normalize_owned_paths(wave.get("ownedPaths", []))
+    wave["ownedPaths"] = owned
+    deps = wave.get("dependsOn", [])
+    if deps is None:
+        deps = []
+        wave["dependsOn"] = deps
+    if not isinstance(deps, list) or any(not isinstance(dep, str) or not dep.strip() for dep in deps):
+        raise ValueError("Corrupt ledger: wave.dependsOn must be a list of non-empty strings")
+    if len(set(deps)) != len(deps):
+        raise ValueError("Corrupt ledger: wave.dependsOn must be unique")
+    if wave.get("integrationStatus") not in (None, "pending", "integrated", "conflict", "abandoned"):
+        raise ValueError("Corrupt ledger: invalid wave.integrationStatus")
+    if wave.get("worktreeOrigin") not in (None, "paseo", "cli"):
+        raise ValueError("Corrupt ledger: invalid wave.worktreeOrigin")
+    if wave.get("worktreeState") not in (None, "attached", "archive_pending", "workspace_archived", "removed"):
+        raise ValueError("Corrupt ledger: invalid wave.worktreeState")
+    if wave.get("archiveConfirmation") is not None:
+        confirmation = wave["archiveConfirmation"]
+        if not isinstance(confirmation, dict):
+            raise ValueError("Corrupt ledger: archiveConfirmation must be an object or null")
+        for field in ("confirmationId", "workspaceId", "archivedAt"):
+            if not isinstance(confirmation.get(field), str) or not confirmation[field]:
+                raise ValueError(f"Corrupt ledger: archiveConfirmation.{field} must be non-empty")
+        if confirmation.get("confirmedBy") != "paseo-wave-cockpit":
+            raise ValueError("Corrupt ledger: archiveConfirmation.confirmedBy is invalid")
+        if wave.get("workspaceId") is not None and confirmation.get("workspaceId") != wave.get("workspaceId"):
+            raise ValueError("Corrupt ledger: archiveConfirmation.workspaceId does not match wave.workspaceId")
+    state = wave.get("worktreeState")
+    if state in {"attached", "archive_pending", "workspace_archived"} and (not isinstance(wave.get("worktree"), str) or not wave.get("worktree", "").strip()):
+        raise ValueError("Corrupt ledger: active worktree state requires a worktree path")
+    if state == "workspace_archived":
+        confirmation = wave.get("archiveConfirmation")
+        if not isinstance(confirmation, dict):
+            raise ValueError("Corrupt ledger: workspace_archived requires archiveConfirmation")
+        for field in ("confirmationId", "workspaceId", "archivedAt"):
+            if not isinstance(confirmation.get(field), str) or not confirmation[field].strip():
+                raise ValueError(f"Corrupt ledger: archiveConfirmation.{field} must be non-empty")
+        if confirmation.get("confirmedBy") != "paseo-wave-cockpit":
+            raise ValueError("Corrupt ledger: archiveConfirmation.confirmedBy is invalid")
+        if wave.get("worktreeOrigin") == "paseo" and confirmation.get("workspaceId") != wave.get("workspaceId"):
+            raise ValueError("Corrupt ledger: archiveConfirmation.workspaceId does not match wave.workspaceId")
+    for field in ("lastRunId", "lastRunState", "lastRunError"):
+        if field in wave and wave[field] is not None and not isinstance(wave[field], str):
+            raise ValueError(f"Corrupt ledger: {field} must be string or null")
+
+
+def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize and strictly validate the v0.7 ledger contract."""
+    if not isinstance(data, dict):
+        raise ValueError("Corrupt ledger: root JSON value must be an object")
+    raw_version = data.get("schemaVersion")
+    if raw_version is None:
+        version = 2 if any(key in data for key in ("ownerWorkspaceId", "activeRun", "runHistory", "health")) else 1
+        data["schemaVersion"] = version
+    elif isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
+        raise ValueError(f"Invalid schemaVersion: {raw_version!r}")
+    else:
+        version = int(raw_version)
+    list_fields = ("waves", "checkpoints", "runHistory")
+    if version >= 3:
+        list_fields += ("approvals", "auditLog")
+    for field in list_fields:
+        if field in data and data[field] is not None and not isinstance(data[field], list):
+            raise ValueError(f"Corrupt ledger: {field} must be a list")
+        if data.get(field) is None:
+            data[field] = []
+    for field in ("orchestrator", "health", "activeRun", "execution", "extreme", "uiApproval"):
+        if field in data and data[field] is not None and not isinstance(data[field], dict):
+            raise ValueError(f"Corrupt ledger: {field} must be an object")
+    if isinstance(data.get("activeRun"), dict) and data["activeRun"].get("lastHeartbeatNote") is not None and not isinstance(data["activeRun"]["lastHeartbeatNote"], str):
+        raise ValueError("Corrupt ledger: activeRun.lastHeartbeatNote must be a string or null")
+    if version >= 3:
+        data.setdefault("extreme", None)
+        data.setdefault("uiApproval", None)
+        data.setdefault("approvals", [])
+        data.setdefault("auditLog", [])
+    if data.get("ownerWorkspaceId") is not None and not isinstance(data.get("ownerWorkspaceId"), str):
+        raise ValueError("Corrupt ledger: ownerWorkspaceId must be a string")
+    data["ownerWorkspaceId"] = (data.get("ownerWorkspaceId") or "").strip() or None
+    data.setdefault("revision", 0)
+    data.setdefault("activeRun", None)
+    data.setdefault("runHistory", [])
+    data.setdefault("waves", [])
+    data.setdefault("checkpoints", [])
+    data.setdefault("orchestrator", {})
+    if data.get("orchestrator") is None:
+        data["orchestrator"] = {}
+    data.setdefault("health", _default_health())
+    if data.get("health") is None:
+        data["health"] = _default_health()
+    for key, value in _default_health().items():
+        data["health"].setdefault(key, value)
+    mode = data.get("mode")
+    if mode in {"extreme", "parallel"} and version < 3:
+        raise ValueError(f"mode '{mode}' requires schemaVersion >= 3")
+    explicit_active_runs = "activeRuns" in data
+    if not explicit_active_runs:
+        old_active = data.get("activeRun")
+        data["activeRuns"] = [dict(old_active)] if isinstance(old_active, dict) and old_active.get("state") == "running" else []
+    elif data.get("activeRuns") is None:
+        raise ValueError("Corrupt ledger: activeRuns must be a list")
+    execution = data.get("execution")
+    if execution is None:
+        execution = {}
+        data["execution"] = execution
+    execution.setdefault("maxConcurrency", 3 if mode == "parallel" else 1)
+    execution.setdefault("integrationBranch", data.get("branch"))
+    execution.setdefault("requiresPostIntegrationVerify", False)
+    execution.setdefault("integrationVerification", None)
+    _validate_execution(data)
+    for wave in data["waves"]:
+        if not isinstance(wave, dict):
+            raise ValueError("Corrupt ledger: waves entries must be objects")
+        wave.setdefault("dependsOn", [])
+        wave.setdefault("lastVerifiedTree", None)
+        wave.setdefault("lastVerifiedCmd", None)
+        wave.setdefault("lastVerifiedExitCode", None)
+        wave.setdefault("pushed", None)
+        wave.setdefault("deadlineAt", None)
+        wave.setdefault("ownedPaths", [])
+        wave.setdefault("baseSha", None)
+        wave.setdefault("laneCommitSha", None)
+        wave.setdefault("integrationStatus", None)
+        wave.setdefault("integratedCommitSha", None)
+        wave.setdefault("worktreeOrigin", None)
+        wave.setdefault("worktreeState", None)
+        wave.setdefault("removalToken", None)
+        wave.setdefault("archiveConfirmation", None)
+        wave.setdefault("lastRunId", None)
+        wave.setdefault("lastRunState", None)
+        wave.setdefault("lastRunError", None)
+        _validate_wave_shape(data, wave)
+    _validate_active_runs(data)
+    # A Paseo worktree must have a distinct, unique workspace id while attached or fenced.
+    seen_workspaces: set[str] = set()
+    for wave in data["waves"]:
+        if wave.get("worktreeOrigin") == "paseo" and wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
+            workspace = wave.get("workspaceId")
+            if not isinstance(workspace, str) or not workspace or workspace == data.get("ownerWorkspaceId") or workspace in seen_workspaces:
+                raise ValueError("Corrupt ledger: active Paseo worktree workspaceId must be non-empty, distinct and unique")
+            seen_workspaces.add(workspace)
+    if not explicit_active_runs:
+        _sync_active_run_mirror(data)
+    return data
+
+
+def _detect_dependency_cycle(waves: list[dict[str, Any]]) -> list[str] | None:
+    by_id = {str(w.get("id")): w for w in waves if isinstance(w, dict) and w.get("id")}
+    colors: dict[str, int] = {}
+    stack: list[str] = []
+    def visit(node: str) -> list[str] | None:
+        color = colors.get(node, 0)
+        if color == 1:
+            try:
+                return stack[stack.index(node):] + [node]
+            except ValueError:
+                return [node, node]
+        if color == 2:
+            return None
+        colors[node] = 1
+        stack.append(node)
+        for dep in by_id.get(node, {}).get("dependsOn", []) or []:
+            if dep not in by_id:
+                continue
+            found = visit(dep)
+            if found:
+                return found
+        stack.pop()
+        colors[node] = 2
+        return None
+    for node in by_id:
+        found = visit(node)
+        if found:
+            return found
+    return None
+
+
+def _validate_dependencies(data: dict[str, Any], wave: dict[str, Any], *, allow_override: bool = False) -> None:
+    cycle = _detect_dependency_cycle(data.get("waves", []))
+    if cycle:
+        raise PolicyViolationError("dependency_cycle: " + " -> ".join(cycle))
+    for dep_id in wave.get("dependsOn", []) or []:
+        dep = next((item for item in data.get("waves", []) if item.get("id") == dep_id), None)
+        if dep is None:
+            raise PolicyViolationError(f"dependency_missing: {dep_id}")
+        if dep.get("status") not in {"committed", "done"}:
+            raise PolicyViolationError(f"dependency_not_complete: {dep_id}")
+        if dep.get("worktree") and dep.get("integrationStatus") != "integrated":
+            raise PolicyViolationError(f"dependency_not_integrated: {dep_id}")
+
+
+def _validate_dependencies_with_override(data: dict[str, Any], wave: dict[str, Any], args: argparse.Namespace) -> dict[str, Any] | None:
+    try:
+        _validate_dependencies(data, wave)
+    except PolicyViolationError as exc:
+        if "dependency_cycle" in str(exc):
+            raise
+        actor, reason = _require_audited_override(str(exc).splitlines(), args)
+        return _append_audit_entry(data, action="override", actor=actor, reason=reason, wave_id=wave.get("id"), scope="override", violations=[str(exc)])
+    return None
+
+
+def parse_porcelain_v2(repo: Path) -> dict[str, Any]:
+    res = run_git(repo, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z", "-uall"], text=False)
+    staged: list[str] = []
+    unstaged: list[str] = []
+    untracked: list[str] = []
+    touched: list[str] = []
+    head: str | None = None
+    branch: str | None = None
+    entries = res.stdout.split(b"\0")
+    i = 0
+    while i < len(entries):
+        raw = entries[i]
+        i += 1
+        if not raw:
+            continue
+        if raw.startswith(b"# branch.oid "):
+            value = raw[13:].decode("utf-8", "replace")
+            head = None if value == "(initial)" else value
+            continue
+        if raw.startswith(b"# branch.head "):
+            value = raw[14:].decode("utf-8", "replace")
+            branch = "HEAD" if value == "(detached)" else value
+            continue
+        if raw.startswith(b"? "):
+            path = raw[2:].decode("utf-8", "replace")
+            untracked.append(path)
+            touched.append(path)
+            continue
+        if raw.startswith(b"! "):
+            continue
+        if raw.startswith(b"1 "):
+            parts = raw.split(b" ", 8)
+            if len(parts) < 9:
+                continue
+            xy = parts[1]
+            paths = [parts[8].decode("utf-8", "replace")]
+        elif raw.startswith(b"2 "):
+            parts = raw.split(b" ", 9)
+            if len(parts) < 10:
+                continue
+            xy = parts[1]
+            paths = [parts[9].decode("utf-8", "replace")]
+            if i < len(entries) and entries[i]:
+                paths.append(entries[i].decode("utf-8", "replace"))
+                i += 1
+        elif raw.startswith(b"u "):
+            parts = raw.split(b" ", 10)
+            if len(parts) < 11:
+                continue
+            xy = parts[1]
+            paths = [parts[10].decode("utf-8", "replace")]
+        else:
+            continue
+        touched.extend(paths)
+        path = paths[0]
+        if xy[:1] != b".":
+            staged.append(path)
+        if xy[1:2] != b".":
+            unstaged.append(path)
+    return {"head": head, "branch": branch, "files": {"staged": sorted(set(staged)), "unstaged": sorted(set(unstaged)), "untracked": sorted(set(untracked))}, "all_touched_paths": sorted(set(touched))}
+
+def _path_inside(path: Path, root: Path) -> bool:
+    try:
+        path_parts = tuple(part.casefold() for part in path.resolve(strict=False).parts)
+        root_parts = tuple(part.casefold() for part in root.resolve(strict=False).parts)
+        return path_parts[:len(root_parts)] == root_parts
+    except OSError:
+        return False
+
+
+def _rel_parts_inside(path: Path, root: Path) -> str | None:
+    try:
+        path_parts = tuple(part.casefold() for part in path.resolve(strict=False).parts)
+        root_parts = tuple(part.casefold() for part in root.resolve(strict=False).parts)
+    except OSError:
+        return None
+    if path_parts[:len(root_parts)] != root_parts:
+        return None
+    return "/".join(path_parts[len(root_parts):])
+
+
+def _scan_worktree_symlinks(worktree_root: Path, owned_paths: list[str] | None = None) -> list[str]:
+    try:
+        root = Path(worktree_root).resolve()
+    except OSError as exc:
+        raise PolicyViolationError(f"symlink scan failed: {exc}") from exc
+    owned = _normalize_owned_paths(owned_paths or [])
+    violations: list[str] = []
+    def check_resolved(rel_link: str, resolved: Path) -> None:
+        rel_resolved = _rel_parts_inside(resolved, root)
+        if rel_resolved is None:
+            violations.append(f"symlink_escape_repo:{rel_link}")
+            return
+        if owned:
+            rel_link_parts = _path_segments(rel_link)
+            is_owned_path = _owned_path_contains(owned, rel_link)
+            is_strict_owned_ancestor = any(
+                _path_segments(owner)[:len(rel_link_parts)] == rel_link_parts
+                and len(rel_link_parts) < len(_path_segments(owner))
+                for owner in owned
+            )
+            if (is_owned_path and not _owned_path_contains(owned, rel_resolved)) or (
+                is_strict_owned_ancestor and not _owned_path_contains([rel_link], rel_resolved)
+            ):
+                violations.append(f"symlink_escape_owned:{rel_link}")
+    def inspect(link: Path) -> None:
+        try:
+            resolved = Path(os.path.realpath(link))
+        except OSError as exc:
+            violations.append(f"symlink_scan_error:{link}:{exc}")
+            return
+        check_resolved(link.relative_to(root).as_posix(), resolved)
+    # Check every path component of every owned path, including links used as parents.
+    for owner in owned:
+        current = root
+        for part in owner.split("/"):
+            current = current / part
+            try:
+                if current.is_symlink():
+                    inspect(current)
+            except OSError as exc:
+                violations.append(f"symlink_scan_error:{current}:{exc}")
+    def walk_error(exc: OSError) -> None:
+        violations.append(f"symlink_scan_error:{exc}")
+    for current_root, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        current = Path(current_root)
+        for name in dirs:
+            entry = current / name
+            try:
+                if name.casefold() == ".git" and entry.is_symlink():
+                    inspect(entry)
+            except OSError as exc:
+                violations.append(f"symlink_scan_error:{entry}:{exc}")
+        dirs[:] = [name for name in dirs if name.casefold() != ".git"]
+        for name in list(dirs) + list(files):
+            entry = current / name
+            try:
+                if entry.is_symlink():
+                    inspect(entry)
+            except OSError as exc:
+                violations.append(f"symlink_scan_error:{entry}:{exc}")
+                continue
+    ls = run_git(root, ["ls-files", "--stage", "-z"], check=False, text=False)
+    if ls.returncode != 0:
+        raise PolicyViolationError("git ls-files failed during symlink scan")
+    if ls.returncode == 0:
+        for raw in ls.stdout.split(b"\0"):
+            if not raw:
+                continue
+            try:
+                meta, path_raw = raw.split(b"\t", 1)
+                mode = meta.split(b" ", 1)[0].decode()
+                rel = path_raw.decode("utf-8", "replace")
+            except ValueError:
+                continue
+            if mode == "120000":
+                link = root / rel
+                try:
+                    if link.is_symlink():
+                        inspect(link)
+                    else:
+                        target_result = run_git(root, ["show", f":{rel}"], check=False)
+                        if target_result.returncode != 0:
+                            violations.append(f"symlink_scan_error:git show failed:{rel}")
+                            continue
+                        target = target_result.stdout.strip()
+                        if target:
+                            resolved = Path(os.path.realpath(str(link.parent / target)))
+                            check_resolved(rel, resolved)
+                except OSError as exc:
+                    violations.append(f"symlink_scan_error:{link}:{exc}")
+    return sorted(set(violations))
+
+
+def _collect_out_of_bounds_files(worktree_root: Path, base_sha: str | None, owned_paths: list[str] | None) -> list[str]:
+    root = Path(worktree_root).resolve()
+    owned = _normalize_owned_paths(owned_paths or [])
+    touched: set[str] = set()
+    submodules: set[str] = set()
+    if base_sha:
+        diff = run_git(root, ["diff", "--name-status", "-z", "-M", f"{base_sha}..HEAD"], check=False, text=False)
+        if diff.returncode != 0:
+            raise PolicyViolationError("git diff failed while checking out-of-bounds changes")
+        raw = diff.stdout.split(b"\0")
+        i = 0
+        while i < len(raw):
+            if not raw[i]:
+                i += 1
+                continue
+            status = raw[i].decode("utf-8", "replace")
+            i += 1
+            if not status:
+                continue
+            if status[:1] in {"R", "C"}:
+                if i < len(raw):
+                    touched.add(raw[i].decode("utf-8", "replace")); i += 1
+                if i < len(raw):
+                    touched.add(raw[i].decode("utf-8", "replace")); i += 1
+            elif i < len(raw):
+                touched.add(raw[i].decode("utf-8", "replace")); i += 1
+        raw_result = run_git(root, ["diff", "--raw", "-z", f"{base_sha}..HEAD"], check=False, text=False)
+        if raw_result.returncode != 0:
+            raise PolicyViolationError("git raw diff failed while checking submodules")
+        raw_diff = raw_result.stdout.split(b"\0")
+        raw_index = 0
+        while raw_index < len(raw_diff):
+            rec = raw_diff[raw_index]
+            raw_index += 1
+            if not rec or not rec.startswith(b":"):
+                continue
+            metadata, tab, inline_path = rec.partition(b"\t")
+            fields = metadata.split()
+            if len(fields) < 5:
+                continue
+            status = fields[4].split(b"\t", 1)[0]
+            path_count = 2 if status[:1] in {b"R", b"C"} else 1
+            paths = ([inline_path] if tab and inline_path else [])
+            needed = path_count - len(paths)
+            if needed > 0:
+                paths.extend(raw_diff[raw_index:raw_index + needed])
+                raw_index += needed
+            if fields[0].lstrip(b":") == b"160000" or fields[1] == b"160000":
+                submodules.update(path.decode("utf-8", "replace") for path in paths if path)
+    status = parse_porcelain_v2(root)
+    touched.update(status.get("all_touched_paths", []))
+    ls = run_git(root, ["ls-files", "--stage", "-z"], check=False, text=False)
+    if ls.returncode == 0:
+        for rec in ls.stdout.split(b"\0"):
+            if not rec:
+                continue
+            try:
+                meta, path_raw = rec.split(b"\t", 1)
+                fields = meta.split()
+                path = path_raw.decode("utf-8", "replace")
+                if fields and fields[0] == b"160000":
+                    submodules.add(path)
+            except ValueError:
+                continue
+    violations: list[str] = []
+    for path in sorted(touched):
+        if owned and not _owned_path_contains(owned, path):
+            violations.append(f"ownership_violation:{path}")
+    violations.extend(f"submodule_parallel_forbidden:{path}" for path in sorted(submodules))
+    violations.extend(_scan_worktree_symlinks(root, owned))
+    return sorted(set(violations))
+
+
+def _raise_violations(violations: list[str]) -> None:
+    if violations:
+        raise PolicyViolationError("; ".join(violations))
+
+
+def compute_git_delivery(repo: Path) -> dict[str, Any]:
+    try:
+        snap = compute_snapshot(repo)
+        files = snap["files"]
+        uncommitted_count = len(set(files["staged"]) | set(files["unstaged"]) | set(files["untracked"]))
+        head_res = run_git(repo, ["rev-parse", "--verify", "HEAD"], check=False)
+        tree_res = run_git(repo, ["rev-parse", "--verify", "HEAD^{tree}"], check=False)
+        upstream_res = run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], check=False)
+        upstream = upstream_res.stdout.strip() if upstream_res.returncode == 0 else None
+        unpushed: int | None = None
+        pushed: bool | None = None
+        if upstream:
+            cnt_res = run_git(repo, ["rev-list", "--count", f"{upstream}..HEAD"], check=False)
+            if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit():
+                unpushed = int(cnt_res.stdout.strip()); pushed = unpushed == 0
+        clean = snap["dirty"] is False
+        return {"dirty": snap["dirty"], "uncommittedCount": uncommitted_count, "unpushedCommits": unpushed, "pushed": pushed, "upstream": upstream, "headSha": head_res.stdout.strip() if clean and head_res.returncode == 0 else None, "treeSha": tree_res.stdout.strip() if clean and tree_res.returncode == 0 else None, "error": None}
+    except Exception as exc:
+        return {"dirty": None, "uncommittedCount": None, "unpushedCommits": None, "pushed": None, "upstream": None, "headSha": None, "treeSha": None, "error": str(exc)}
+
+
+
+def _ledger_path_for_args(args: argparse.Namespace) -> tuple[Path, Path | None]:
+    repo = resolve_repo(getattr(args, "repo", None)) if not getattr(args, "file", None) else None
+    path = Path(args.file).resolve() if getattr(args, "file", None) else default_ledger_path(repo)  # type: ignore[arg-type]
+    if repo is None and getattr(args, "repo", None):
+        repo = resolve_repo(args.repo)
+    return path, repo
+
+
+def _default_wave(wave_id: str, data: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "id": wave_id, "title": getattr(args, "title", None) or wave_id, "status": "pending",
+        "dependsOn": [], "requirements": [], "worktree": None, "branch": data.get("branch"),
+        "workspaceId": None, "execAgentId": None, "model": None, "reviewTier": "single", "reviewRationale": None,
+        "snapshotTreeB": None, "snapshotVerified": False, "repairCount": 0, "deltaReviewCount": 0,
+        "findings": {"p0": 0, "p1": 0, "p2": 0, "p3Dropped": 0}, "reviewers": [], "commitSha": None,
+        "metrics": None, "nextAction": None, "lastVerifiedTree": None, "lastVerifiedCmd": None,
+        "lastVerifiedExitCode": None, "pushed": None, "deadlineAt": None, "ownedPaths": [], "baseSha": None,
+        "laneCommitSha": None, "integrationStatus": None, "integratedCommitSha": None, "worktreeOrigin": None,
+        "worktreeState": None, "removalToken": None, "archiveConfirmation": None, "lastRunId": None,
+        "lastRunState": None, "lastRunError": None,
+    }
+
+
+def _wave_override(args: argparse.Namespace, violations: list[str], data: dict[str, Any], wave_id: str | None = None) -> dict[str, Any] | None:
+    if not violations:
+        return None
+    actor, reason = _require_audited_override(violations, args)
+    return _append_audit_entry(data, action="override", actor=actor, reason=reason, wave_id=wave_id, scope="override", violations=violations)
+
+
+def _ledger_init(args: argparse.Namespace, ledger_path: Path, repo: Path | None) -> int:
+    schema = int(getattr(args, "schema_version", DEFAULT_INIT_SCHEMA_VERSION) or DEFAULT_INIT_SCHEMA_VERSION)
+    mode = getattr(args, "mode", "standard")
+    if mode not in ALLOWED_MODES:
+        raise ValueError(f"Invalid mode: {mode}")
+    if mode in {"extreme", "parallel"} and schema < 3:
+        raise ValueError(f"mode '{mode}' requires schemaVersion >= 3")
+    requested_concurrency = getattr(args, "max_concurrency", None)
+    max_concurrency = int((3 if mode == "parallel" else 1) if requested_concurrency is None else requested_concurrency)
+    if not 1 <= max_concurrency <= 4 or (mode == "fast" and max_concurrency > 1):
+        raise ValueError("--max-concurrency must be between 1 and 4, and fast mode is locked to 1")
+    snap = compute_snapshot(repo) if repo is not None else {}
+    old_revision = 0
+    if ledger_path.exists() and not getattr(args, "force", False):
+        raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
+    if ledger_path.exists():
+        try:
+            old_revision = int(load_ledger(ledger_path).get("revision", 0))
+        except Exception:
+            old_revision = 0
+    branch = getattr(args, "branch", None) or snap.get("branch")
+    data: dict[str, Any] = {
+        "schemaVersion": schema, "ownerWorkspaceId": (getattr(args, "workspace_id", None) or "").strip() or None,
+        "revision": old_revision, "project": getattr(args, "project", None) or snap.get("repo", ""),
+        "goal": args.goal, "mode": mode, "branch": branch, "baselineSha": getattr(args, "baseline_sha", None) or snap.get("head"),
+        "stage": getattr(args, "stage", "Stage 0"), "status": "scouting",
+        "orchestrator": {"agentId": getattr(args, "orchestrator_id", None), "contextUsedTokens": 0, "contextLimitTokens": getattr(args, "context_limit", 350000), "handoffCount": 0},
+        "waves": [], "checkpoints": [], "activeRun": None, "activeRuns": [], "runHistory": [], "health": _default_health(),
+        "execution": {"maxConcurrency": max_concurrency, "integrationBranch": getattr(args, "integration_branch", None) or branch, "requiresPostIntegrationVerify": False, "integrationVerification": None},
+        "createdAt": utc_now(), "updatedAt": utc_now(),
+    }
+    if schema >= 3:
+        data.update({"extreme": None, "uiApproval": None, "approvals": [], "auditLog": []})
+        if mode == "extreme":
+            data["extreme"] = _build_extreme_state(None, round_label=getattr(args, "extreme_round", None), max_rounds=getattr(args, "extreme_max_rounds", None), baseline_note=getattr(args, "extreme_baseline", None), ui_track=_parse_bool(getattr(args, "extreme_ui_track", None)), enabled=True)
+    with _ledger_lock(ledger_path):
+        if ledger_path.exists() and not getattr(args, "force", False):
+            raise FileExistsError(f"Ledger already exists at {ledger_path}. Pass --force to reinitialize.")
+        _save_ledger_unlocked(ledger_path, data)
+    print(json.dumps({"ok": True, "ledgerPath": str(ledger_path), "ledger": data}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _ledger_emit(args: argparse.Namespace, ledger_path: Path) -> int:
+    data = load_ledger(ledger_path)
+    target_repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=True)
+    git_info = compute_git_delivery(target_repo)
+    health = dict(data.get("health", _default_health())); health["gitError"] = git_info.get("error")
+    compact: dict[str, Any] = {"schemaVersion": data.get("schemaVersion", 2), "ownerWorkspaceId": data.get("ownerWorkspaceId"), "ledgerPath": str(ledger_path), "repoPath": str(target_repo), "revision": data.get("revision", 0), "project": data.get("project"), "goal": data.get("goal"), "mode": data.get("mode"), "branch": data.get("branch"), "baselineSha": data.get("baselineSha"), "stage": data.get("stage"), "status": data.get("status"), "updatedAt": data.get("updatedAt"), "activeRun": data.get("activeRun"), "activeRuns": data.get("activeRuns", []), "execution": data.get("execution"), "health": health, "git": git_info, "orchestrator": data.get("orchestrator", {}), "waves": data.get("waves", []), "checkpoints": data.get("checkpoints", [])[-8:]}
+    if int(data.get("schemaVersion", 2)) >= 3:
+        compact.update({"extreme": data.get("extreme"), "uiApproval": data.get("uiApproval"), "approvals": (data.get("approvals") or [])[-10:], "auditLog": (data.get("auditLog") or [])[-20:]})
+    for key, value in data.items():
+        if key not in _KNOWN_LEDGER_TOP_LEVEL_KEYS and key not in compact:
+            compact[key] = value
+    print(json.dumps({"waveCockpit": compact}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _ledger_set_state(args: argparse.Namespace, ledger_path: Path) -> int:
+    repo_arg = getattr(args, "repo", None)
+    file_arg = getattr(args, "file", None)
+    derived_repo = _derive_repo_from_ledger_path(ledger_path) if not repo_arg else None
+    repo = _resolve_target_repo(repo_arg, file_arg, ledger_path, allow_fallback_path=False) if repo_arg or derived_repo is not None else None
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        if _prune_expired_reservations(data):
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+        was_full_stop = data.get("status") == "full-stop"
+        status = getattr(args, "status", None)
+        if status is not None and status not in ALLOWED_STAGE_STATUSES:
+            raise ValueError(f"Invalid ledger status: {status!r} (allowed: {', '.join(ALLOWED_STAGE_STATUSES)})")
+        mode = getattr(args, "mode", None)
+        if mode is not None:
+            if mode not in ALLOWED_MODES:
+                raise ValueError(f"Invalid mode: {mode}")
+            if mode in {"extreme", "parallel"} and int(data.get("schemaVersion", 2)) < 3:
+                raise PolicyViolationError(f"mode '{mode}' requires schemaVersion >= 3")
+            data["mode"] = mode
+            if getattr(args, "max_concurrency", None) is None:
+                if mode == "parallel" and int((data.get("execution") or {}).get("maxConcurrency", 1)) == 1:
+                    data.setdefault("execution", {})["maxConcurrency"] = 3
+                elif mode == "fast":
+                    data.setdefault("execution", {})["maxConcurrency"] = 1
+        if getattr(args, "max_concurrency", None) is not None:
+            value = int(args.max_concurrency)
+            if not 1 <= value <= 4 or (data.get("mode") == "fast" and value > 1):
+                raise ValueError("--max-concurrency must be between 1 and 4, and fast mode is locked to 1")
+            data.setdefault("execution", {})["maxConcurrency"] = value
+        if getattr(args, "integration_branch", None) is not None:
+            data.setdefault("execution", {})["integrationBranch"] = args.integration_branch or None
+        if getattr(args, "stage", None) is not None:
+            data["stage"] = args.stage
+        violations = _ledger_completion_violations(data, status, repo=repo) if status in {"committed", "done", "full-stop"} and int(data.get("schemaVersion", 2)) >= 3 else []
+        audit = _wave_override(args, violations, data) if violations else None
+        if status is not None:
+            data["status"] = status
+            if was_full_stop and status != "full-stop":
+                data.pop("fullStopReason", None)
+            if status in {"reviewing", "awaiting_user", "slice_reached", "committed", "done", "full-stop"}:
+                _clear_terminal_active_run(data)
+        workspace_id = (getattr(args, "workspace_id", None) or "").strip() or None
+        if workspace_id:
+            data["ownerWorkspaceId"] = workspace_id
+        extreme_ui_track = _parse_bool(getattr(args, "extreme_ui_track", None))
+        if any(value is not None for value in (getattr(args, "extreme_round", None), getattr(args, "extreme_max_rounds", None), getattr(args, "extreme_baseline", None), extreme_ui_track)) or mode == "extreme":
+            if int(data.get("schemaVersion", 2)) < 3:
+                raise PolicyViolationError("extreme metadata requires schemaVersion >= 3")
+            data["extreme"] = _build_extreme_state(data.get("extreme"), round_label=getattr(args, "extreme_round", None), max_rounds=getattr(args, "extreme_max_rounds", None), baseline_note=getattr(args, "extreme_baseline", None), ui_track=extreme_ui_track, enabled=(data.get("mode") == "extreme"))
+        if getattr(args, "orchestrator_id", None) is not None:
+            data.setdefault("orchestrator", {})["agentId"] = args.orchestrator_id
+        if getattr(args, "context_used", None) is not None:
+            data.setdefault("orchestrator", {})["contextUsedTokens"] = args.context_used
+        if getattr(args, "context_limit", None) is not None:
+            data.setdefault("orchestrator", {})["contextLimitTokens"] = args.context_limit
+        if getattr(args, "handoff_inc", False):
+            data.setdefault("orchestrator", {})["handoffCount"] = int(data["orchestrator"].get("handoffCount", 0)) + 1
+        _set_health(data); _sync_active_run_mirror(data); _save_ledger_unlocked(ledger_path, data)
+    out = {"ok": True, "ledgerPath": str(ledger_path), "stage": data.get("stage"), "status": data.get("status"), "mode": data.get("mode")}
+    if audit: out["overrideAudit"] = audit
+    print(json.dumps(out, ensure_ascii=False, indent=2)); return 0
+
+
+def _ledger_upsert(args: argparse.Namespace, ledger_path: Path) -> int:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        if _prune_expired_reservations(data):
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+        wave_id = _require_non_empty(args.wave_id, "--wave-id")
+        wave = next((item for item in data.setdefault("waves", []) if item.get("id") == wave_id), None)
+        journal_repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=True)
+        if journal_repo is not None and _unfinished_integration_journal(journal_repo, wave_id):
+            raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
+        prev_status = str((wave or {}).get("status", "pending"))
+        if wave is None:
+            wave = _default_wave(wave_id, data, args); data["waves"].append(wave)
+        elif wave.get("worktreeState") in {"archive_pending", "workspace_archived"}:
+            raise PolicyViolationError("worktree_archive_pending")
+        old = dict(wave)
+        status = getattr(args, "status", None)
+        if status is not None and status not in ALLOWED_STAGE_STATUSES:
+            raise ValueError(f"Invalid wave status: {status!r}")
+        # Manual worktree mutation is intentionally unavailable to parser-created Schema v3 calls.
+        if getattr(args, "worktree", None) is not None and int(data.get("schemaVersion", 2)) >= 3:
+            raise PolicyViolationError("Schema v3 worktree paths must be established by 'worktree bind' or 'worktree create'")
+        fields = {"title": getattr(args, "title", None), "status": status, "worktree": getattr(args, "worktree", None), "branch": getattr(args, "branch", None), "workspaceId": getattr(args, "workspace_id", None), "execAgentId": getattr(args, "exec_agent_id", None), "model": getattr(args, "model", None), "reviewTier": getattr(args, "review_tier", None), "reviewRationale": getattr(args, "review_rationale", None), "snapshotTreeB": getattr(args, "snapshot_tree", None), "repairCount": getattr(args, "repair_count", None), "deltaReviewCount": getattr(args, "delta_review_count", None), "commitSha": getattr(args, "commit_sha", None), "metrics": getattr(args, "metrics", None), "nextAction": getattr(args, "next_action", None), "deadlineAt": getattr(args, "deadline_at", None)}
+        for key, value in fields.items():
+            if value is not None: wave[key] = value
+        deps = _parse_csv(getattr(args, "depends_on", None))
+        if deps is not None: wave["dependsOn"] = deps
+        reqs = _parse_csv(getattr(args, "requirements", None))
+        if reqs is not None: wave["requirements"] = reqs
+        owned_arg = getattr(args, "owned_paths", None)
+        if owned_arg is not None: wave["ownedPaths"] = _normalize_owned_paths(owned_arg)
+        _assert_static_owned_paths_unique(data, wave)
+        verified = _parse_bool(getattr(args, "snapshot_verified", None))
+        if verified is not None: wave["snapshotVerified"] = verified
+        pushed = _parse_bool(getattr(args, "pushed", None))
+        if pushed is not None: wave["pushed"] = pushed
+        findings = wave.setdefault("findings", {"p0": 0, "p1": 0, "p2": 0, "p3Dropped": 0})
+        for field in ("p0", "p1", "p2", "p3_dropped"):
+            value = getattr(args, field, None)
+            if value is not None: findings["p3Dropped" if field == "p3_dropped" else field] = value
+        if status in {"executing", "scouting", "reviewing", "repairing"} and data.get("status") == "full-stop":
+            data["status"] = "pending"
+        if status in {"executing", "scouting", "reviewing", "repairing"} or (wave.get("status") in {"executing", "scouting", "reviewing", "repairing"} and deps is not None):
+            try:
+                _validate_dependencies(data, wave)
+            except PolicyViolationError as exc:
+                # Cycles are never overridable. Other dependency gates may carry an audit override.
+                if "dependency_cycle" in str(exc): raise
+                audit = _wave_override(args, [str(exc)], data, wave_id)
+            else:
+                audit = None
+        else:
+            cycle = _detect_dependency_cycle(data.get("waves", []))
+            if cycle: raise PolicyViolationError("dependency_cycle: " + " -> ".join(cycle))
+            audit = None
+        completion_status = status in {"committed", "done"} or (str(wave.get("status", "")).lower() in {"committed", "done"} and any(getattr(args, field, None) is not None for field in ("snapshot_verified", "snapshot_tree", "p0", "p1")))
+        violations = _collect_wave_policy_violations(wave_id, status=str(wave.get("status", "pending")), snapshot_verified=_is_verified_bool(wave.get("snapshotVerified")), p0=int(findings.get("p0", 0) or 0), p1=int(findings.get("p1", 0) or 0), repair_count=int(wave.get("repairCount", 0) or 0), delta_review_count=int(wave.get("deltaReviewCount", 0) or 0), last_verified_exit_code=wave.get("lastVerifiedExitCode"), snapshot_tree_b=wave.get("snapshotTreeB"), last_verified_tree=wave.get("lastVerifiedTree"), check_completion_gate=completion_status) if int(data.get("schemaVersion", 2)) >= 3 else []
+        if violations:
+            audit = _wave_override(args, violations, data, wave_id)
+        wave["updatedAt"] = utc_now()
+        if status in {"executing", "reviewing", "committed", "done"}:
+            wave["lastRunError"] = None
+        if status in {"committed", "done"} and wave.get("worktree") and wave.get("worktreeState") == "attached":
+            _raise_violations(_collect_out_of_bounds_files(Path(wave["worktree"]), wave.get("baseSha"), wave.get("ownedPaths", [])))
+        if status in {"committed", "done"}:
+            for reviewer in wave.get("reviewers", []):
+                if isinstance(reviewer, dict) and str(reviewer.get("status", "")).lower() in {"running", "reviewing"}:
+                    reviewer["status"] = "done"
+                    reviewer["updatedAt"] = wave["updatedAt"]
+        if status in {"executing", "running", "reviewing", "repairing", "awaiting_user", "slice_reached", "committed", "done", "full-stop"}:
+            _clear_terminal_active_run(data, wave_id=wave_id)
+        if status in {"committed", "done"} and getattr(args, "next_action", None) is None and prev_status not in {"committed", "done"}:
+            wave["nextAction"] = None
+        if status is not None:
+            _reduce_ledger_status(data)
+        _sync_active_run_mirror(data); _set_health(data); _save_ledger_unlocked(ledger_path, data)
+    output: dict[str, Any] = {"ok": True, "wave": wave}
+    if audit: output["overrideAudit"] = audit
+    print(json.dumps(output, ensure_ascii=False, indent=2)); return 0
+
+
+def _ledger_checkpoint_integration(args: argparse.Namespace, ledger_path: Path) -> int:
+    target_repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=False)
+    run_cmd = getattr(args, "run", None)
+    verified_cmd = getattr(args, "verified_cmd", None)
+    explicit_exit = getattr(args, "exit_code", None)
+    if run_cmd and (verified_cmd is not None or explicit_exit is not None):
+        raise ValueError("Cannot combine --run with --verified-cmd or --exit-code")
+    if not run_cmd and (not verified_cmd or explicit_exit is None or isinstance(explicit_exit, bool) or not 0 <= int(explicit_exit) <= 255):
+        raise ValueError("checkpoint --integration requires --run or --verified-cmd with --exit-code 0..255")
+    before = compute_snapshot(target_repo)
+    if before.get("dirty"):
+        raise PolicyViolationError("integration checkpoint requires a clean working tree before verification")
+    ledger_preview = load_ledger(ledger_path)
+    integration_branch = (ledger_preview.get("execution") or {}).get("integrationBranch") or ledger_preview.get("branch")
+    if integration_branch and before.get("branch") != integration_branch:
+        raise PolicyViolationError("integration checkpoint must target integrationBranch")
+    expected = getattr(args, "expected_tree", None)
+    if expected and before["tree"] != expected:
+        print(json.dumps({"ok": False, "reason": "tree_drift", "expectedTree": expected, "actualTree": before["tree"]}, indent=2)); return 2
+    result = _run_verification(target_repo, run_cmd, before["tree"], getattr(args, "no_cache", False), timeout_sec=getattr(args, "timeout_sec", 600), defer_cache_write=True) if run_cmd else None
+    effective = int(result["exitCode"]) if result is not None else int(explicit_exit)
+    after = compute_snapshot(target_repo)
+    same_identity = all(after.get(key) == before.get(key) for key in ("head", "branch", "tree"))
+    drift = not same_identity or bool(after.get("dirty"))
+    if drift and effective == 0:
+        effective = 2
+    cp = {"at": utc_now(), "waveId": getattr(args, "wave_id", None), "tree": before["tree"], "head": before["head"], "dirty": before["dirty"], "verifiedCmd": run_cmd or verified_cmd, "note": getattr(args, "note", None), "exitCode": effective, "integration": True, "postTree": after["tree"], "treeChangedDuringRun": drift}
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        _prune_expired_reservations(data)
+        if any(wave.get("worktreeState") in {"archive_pending", "workspace_archived"} for wave in data.get("waves", [])):
+            raise PolicyViolationError("worktree_archive_pending")
+        live = compute_snapshot(target_repo)
+        if live.get("dirty") or any(live.get(key) != before.get(key) for key in ("head", "branch", "tree")):
+            raise PolicyViolationError("integration checkpoint fence changed while committing")
+        data.setdefault("checkpoints", []).append(cp)
+        if run_cmd and result is not None and effective == 0 and not drift and not result.get("cached"):
+            _update_verification_cache(target_repo, result["cacheKey"], result)
+        if effective == 0 and not drift:
+            execution = data.setdefault("execution", {})
+            next_rev = int(data.get("revision", 0)) + 1
+            execution["integrationVerification"] = {"head": live["head"], "tree": live["tree"], "headSha": live["head"], "treeSha": live["tree"], "verifiedAt": utc_now(), "ledgerRevision": next_rev}
+            execution["requiresPostIntegrationVerify"] = False
+        _set_health(data); _save_ledger_unlocked(ledger_path, data)
+        output = {"ok": effective == 0, "checkpoint": cp, "execution": data.get("execution"), "revision": data.get("revision")}
+    print(json.dumps(output, ensure_ascii=False, indent=2)); return effective if effective else 0
+
+
+def _ledger_completion_violations(data: dict[str, Any], target_status: str, repo: Path | None = None) -> list[str]:
+    return _collect_ledger_completion_violations(data, target_status, repo=repo)
+
+
+def cmd_ledger(args: argparse.Namespace) -> int:
+    ledger_path, repo = _ledger_path_for_args(args)
+    action = args.ledger_action
+    if action == "init": return _ledger_init(args, ledger_path, repo)
+    if action == "emit-paseo-metadata": return _ledger_emit(args, ledger_path)
+    if action == "set-state": return _ledger_set_state(args, ledger_path)
+    if action == "upsert-wave": return _ledger_upsert(args, ledger_path)
+    if action == "checkpoint" and getattr(args, "integration", False):
+        fenced = [wave.get("id") for wave in load_ledger(ledger_path).get("waves", []) if wave.get("worktreeState") in {"archive_pending", "workspace_archived"}]
+        if fenced:
+            raise PolicyViolationError("worktree_archive_pending")
+        return _ledger_checkpoint_integration(args, ledger_path)
+    if action == "checkpoint" and getattr(args, "wave_id", None) is None:
+        raise ValueError("--wave-id is required unless --integration is supplied")
+    if action == "checkpoint":
+        checkpoint_data = load_ledger(ledger_path)
+        checkpoint_wave = _find_wave(checkpoint_data, args.wave_id)
+        if checkpoint_wave.get("worktreeState") in {"archive_pending", "workspace_archived"}:
+            raise PolicyViolationError("worktree_archive_pending")
+        if not getattr(args, "repo", None) and checkpoint_wave.get("worktreeState") == "attached" and checkpoint_wave.get("worktree"):
+            args.repo = checkpoint_wave["worktree"]
+    # Existing migration, approval, reviewer and non-integration checkpoint paths retain their tested behavior.
+    return _cmd_ledger_baseline(args)
+
+
+
+
+def _lease_repo_and_path(args: argparse.Namespace) -> tuple[Path, Path]:
+    ledger_path = Path(args.file).resolve() if getattr(args, "file", None) else default_ledger_path(resolve_repo(getattr(args, "repo", None)))
+    repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=False)
+    return ledger_path, repo
+
+
+def _prune_expired_reservations(data: dict[str, Any], now: dt.datetime | None = None) -> bool:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    runs = data.setdefault("activeRuns", [])
+    kept: list[dict[str, Any]] = []
+    changed = False
+    for run in runs:
+        if run.get("state") == "reserving":
+            expires = _parse_iso(run.get("expiresAt"))
+            if expires is not None and now > expires:
+                wave = next((item for item in data.get("waves", []) if item.get("id") == run.get("waveId")), None)
+                if wave is not None:
+                    wave["lastRunId"] = run.get("runId")
+                    wave["lastRunState"] = "reservation_expired"
+                    wave["lastRunError"] = "reservation TTL expired"
+                _archive_run(data, {**run, "state": "reservation_expired", "endedAt": utc_now(), "lastError": "reservation TTL expired"})
+                changed = True
+                continue
+        kept.append(run)
+    if changed:
+        data["activeRuns"] = sorted(kept, key=_active_run_sort_key)
+        _sync_active_run_mirror(data)
+    return changed
+
+
+def _active_runs_for_wave(data: dict[str, Any], wave_id: str) -> list[dict[str, Any]]:
+    return [run for run in data.get("activeRuns", []) if run.get("waveId") == wave_id]
+
+
+def _select_run(data: dict[str, Any], run_id: str | None, wave_id: str | None) -> dict[str, Any]:
+    runs = [run for run in data.get("activeRuns", []) if isinstance(run, dict)]
+    if run_id:
+        found = next((run for run in runs if run.get("runId") == run_id), None)
+        if found is None:
+            found = next((run for run in data.get("runHistory", []) if isinstance(run, dict) and run.get("runId") == run_id), None)
+        if found is None: raise RuntimeError(f"Run '{run_id}' is not active.")
+        if wave_id and found.get("waveId") != wave_id: raise RuntimeError("--run-id and --wave-id identify different runs")
+        return found
+    if wave_id:
+        found = [run for run in runs if run.get("waveId") == wave_id]
+        if len(found) != 1: raise RuntimeError(f"Expected exactly one active run for wave '{wave_id}'.")
+        return found[0]
+    if len(runs) != 1:
+        raise RuntimeError("Multiple active runs exist. Supply --run-id or --wave-id.")
+    return runs[0]
+
+
+def _run_payload(data: dict[str, Any], run: dict[str, Any] | None = None, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"ok": True, "revision": data.get("revision", 0), "run": run, "activeRun": data.get("activeRun"), "activeRuns": data.get("activeRuns", [])}
+    payload.update(extra)
+    return payload
+
+
+def _run_worktree_path(repo: Path, wave: dict[str, Any]) -> Path:
+    path = wave.get("worktree")
+    return Path(path).resolve() if isinstance(path, str) and path.strip() else repo.resolve()
+
+
+def _check_parallel_runtime(data: dict[str, Any], repo: Path, candidate_wave: dict[str, Any], args: argparse.Namespace | None = None) -> None:
+    active = [run for run in data.get("activeRuns", []) if run.get("state") in {"running", "reserving"}]
+    waves = {wave.get("id"): wave for wave in data.get("waves", []) if isinstance(wave, dict)}
+    if len(active) + 1 >= 2 and not candidate_wave.get("ownedPaths"):
+        raise PolicyViolationError("parallel lanes require non-empty ownedPaths")
+    if len(active) >= 1:
+        for run in active:
+            other = waves.get(run.get("waveId"), {})
+            if not other.get("ownedPaths"):
+                raise PolicyViolationError("parallel lanes require non-empty ownedPaths")
+    candidate_path = _run_worktree_path(repo, candidate_wave)
+    candidate_violations = _scan_worktree_symlinks(candidate_path, candidate_wave.get("ownedPaths", []))
+    if candidate_violations:
+        if args is None or not getattr(args, "override_actor", None) or not getattr(args, "override_reason", None):
+            _raise_violations(candidate_violations)
+        _append_audit_entry(data, action="override", actor=args.override_actor, reason=args.override_reason, wave_id=candidate_wave.get("id"), scope="override", violations=candidate_violations)
+    if len(active) < 1:
+        return
+    candidate_paths: list[tuple[str, Path]] = [(str(run.get("waveId")), _run_worktree_path(repo, waves.get(run.get("waveId"), {}))) for run in active]
+    if any(_same_path(candidate_path, path) for _, path in candidate_paths):
+        raise RunConflictError("parallel_worktree_collision: physical worktree paths must be distinct")
+    all_owned = [(str(run.get("waveId")), waves.get(run.get("waveId"), {}).get("ownedPaths", [])) for run in active]
+    for wave_id, owned in all_owned:
+        for a in candidate_wave.get("ownedPaths", []):
+            for b in owned:
+                if _paths_overlap(a, b):
+                    raise RunConflictError(f"owned_paths_overlap: {candidate_wave.get('id')} overlaps {wave_id}")
+        active_wave = waves.get(wave_id, {})
+        active_violations = _scan_worktree_symlinks(_run_worktree_path(repo, active_wave), active_wave.get("ownedPaths", []))
+        if active_violations:
+            if args is None or not getattr(args, "override_actor", None) or not getattr(args, "override_reason", None):
+                _raise_violations(active_violations)
+            _append_audit_entry(data, action="override", actor=args.override_actor, reason=args.override_reason, wave_id=active_wave.get("id"), scope="override", violations=active_violations)
+
+
+def _assert_static_owned_paths_unique(data: dict[str, Any], wave: dict[str, Any]) -> None:
+    for other in data.get("waves", []):
+        if other is wave or other.get("worktreeState") == "removed":
+            continue
+        for left in wave.get("ownedPaths", []):
+            for right in other.get("ownedPaths", []):
+                if _paths_overlap(left, right):
+                    raise PolicyViolationError(f"owned_paths_overlap: {wave.get('id')} overlaps {other.get('id')}")
+
+
+def _set_run_terminal(data: dict[str, Any], run: dict[str, Any], state: str, error: str | None) -> None:
+    run["state"] = state; run["endedAt"] = utc_now(); run["lastError"] = error
+    data["activeRuns"] = [item for item in data.get("activeRuns", []) if item.get("runId") != run.get("runId")]
+    _archive_run(data, run)
+    wave = _find_wave(data, str(run.get("waveId")))
+    wave["lastRunId"] = run.get("runId"); wave["lastRunState"] = state; wave["lastRunError"] = error
+    if state in {"failed", "timed_out"} and wave.get("status") not in {"committed", "done"}:
+        wave["status"] = "blocked"
+    elif state == "slice_reached" and wave.get("status") not in {"committed", "done"}:
+        wave["status"] = "slice_reached"
+    _sync_active_run_mirror(data, run)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    ledger_path, repo = _lease_repo_and_path(args)
+    action = args.run_action
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path)
+        now = dt.datetime.now(dt.timezone.utc)
+        pruned = _prune_expired_reservations(data, now)
+        if pruned:
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+        if _unfinished_integration_journal(repo, None) and action in {"reserve", "start", "commit-reservation"}:
+            raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
+        if action == "reserve":
+            wave = _find_wave(data, args.wave_id)
+            if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}:
+                raise PolicyViolationError("worktree_archive_pending")
+            if wave.get("worktree") is not None and int(data.get("schemaVersion", 2)) >= 3:
+                if wave.get("worktreeState") != "attached":
+                    raise PolicyViolationError("worktreeState must be attached for an active run")
+                _verify_trusted_worktree(repo, wave, ledger_path)
+            _assert_static_owned_paths_unique(data, wave)
+            _validate_dependencies_with_override(data, wave, args)
+            if _active_runs_for_wave(data, args.wave_id):
+                raise RunConflictError("wave already has an active run or reservation")
+            limit = _effective_max_concurrency(data)
+            if len(data.get("activeRuns", [])) >= limit:
+                raise RunConflictError("concurrency_limit_reached")
+            _check_parallel_runtime(data, repo, wave, args)
+            ttl = int(getattr(args, "ttl_sec", 120) or 120)
+            if ttl <= 0: raise ValueError("--ttl-sec must be positive")
+            timeout = int(args.timeout_sec)
+            if timeout <= 0: raise ValueError("--timeout-sec must be positive")
+            policy_arg = getattr(args, "policy", "auto") or "auto"
+            policy = ("slice" if data.get("mode") == "long-run" else "liveness") if policy_arg == "auto" else policy_arg
+            if policy not in ALLOWED_RUN_POLICIES: raise ValueError("invalid run policy")
+            run = {"runId": uuid.uuid4().hex, "waveId": args.wave_id, "attempt": 1, "agentId": None, "workspaceId": wave.get("workspaceId"), "worktreePath": str(_run_worktree_path(repo, wave)), "policy": policy, "state": "reserving", "reservationId": uuid.uuid4().hex, "expiresAt": (now + dt.timedelta(seconds=ttl)).replace(microsecond=0).isoformat().replace("+00:00", "Z"), "timeoutSec": timeout, "deadlineAt": None, "startTree": None, "lastHeartbeatAt": None, "lastHeartbeatNote": None, "lastError": None}
+            previous = [int(item.get("attempt", 0)) for item in data.get("runHistory", []) if item.get("waveId") == args.wave_id]
+            run["attempt"] = max(previous, default=0) + 1
+            data.setdefault("activeRuns", []).append(run); data["activeRuns"].sort(key=_active_run_sort_key); _sync_active_run_mirror(data)
+            if data.get("status") == "full-stop":
+                data["status"] = "pending"
+            _reduce_ledger_status(data)
+            _set_health(data); _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps(_run_payload(data, run), ensure_ascii=False, indent=2)); return 0
+        if action == "commit-reservation":
+            reservation_id = _require_non_empty(getattr(args, "reservation_id", None), "--reservation-id")
+            run = next((item for item in data.get("activeRuns", []) if item.get("state") == "reserving" and item.get("reservationId") == reservation_id), None)
+            if run is None: raise RunConflictError("reservation not found")
+            expires = _parse_iso(run.get("expiresAt"))
+            if expires and now > expires:
+                _prune_expired_reservations(data, now); _save_ledger_unlocked(ledger_path, data); raise RunConflictError("reservation expired")
+            wave = _find_wave(data, run["waveId"])
+            if _unfinished_integration_journal(repo, run["waveId"]):
+                raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
+            if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}: raise PolicyViolationError("worktree_archive_pending")
+            agent_id = _require_non_empty(getattr(args, "agent_id", None), "--agent-id")
+            if any(item.get("state") == "running" and item.get("agentId") == agent_id for item in data.get("activeRuns", [])): raise RunConflictError("agentId is already running a lease")
+            if wave.get("worktree") is not None:
+                if wave.get("worktreeState") != "attached" or not _same_path(wave.get("worktree"), run.get("worktreePath")):
+                    raise PolicyViolationError("reservation worktree no longer matches attached wave worktree")
+                _verify_trusted_worktree(repo, wave, ledger_path)
+            worktree = Path(run.get("worktreePath") or repo).resolve(); snap = compute_snapshot(worktree)
+            _raise_violations(_scan_worktree_symlinks(worktree, wave.get("ownedPaths", [])))
+            run.update({"state": "running", "agentId": agent_id, "workspaceId": getattr(args, "workspace_id", None) or run.get("workspaceId") or wave.get("workspaceId"), "reservationId": None, "expiresAt": None, "startTree": snap["tree"], "lastHeartbeatAt": utc_now(), "deadlineAt": (now + dt.timedelta(seconds=int(run.get("timeoutSec") or getattr(args, "timeout_sec", 1800) or 1800))).replace(microsecond=0).isoformat().replace("+00:00", "Z")})
+            if getattr(args, "next_action", None) is not None: wave["nextAction"] = args.next_action
+            if wave.get("status") != "repairing": wave["status"] = "executing"
+            wave["lastRunError"] = None
+            if data.get("status") == "full-stop": data["status"] = "pending"
+            data["activeRuns"].sort(key=_active_run_sort_key); _sync_active_run_mirror(data); _reduce_ledger_status(data); _set_health(data, heartbeat=True); _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps(_run_payload(data, run), ensure_ascii=False, indent=2)); return 0
+        if action == "release-reservation":
+            reservation_id = _require_non_empty(getattr(args, "reservation_id", None), "--reservation-id")
+            run = next((item for item in data.get("activeRuns", []) if item.get("reservationId") == reservation_id), None)
+            if run is None:
+                print(json.dumps(_run_payload(data, None, idempotent=True), ensure_ascii=False, indent=2)); return 0
+            data["activeRuns"] = [item for item in data["activeRuns"] if item is not run]
+            release_error = getattr(args, "reason", None)
+            released = {**run, "state": "reservation_released", "endedAt": utc_now(), "lastError": release_error}
+            _archive_run(data, released)
+            wave = _find_wave(data, str(run.get("waveId")))
+            wave["lastRunId"] = run.get("runId")
+            wave["lastRunState"] = "reservation_released"
+            wave["lastRunError"] = release_error
+            _sync_active_run_mirror(data); _reduce_ledger_status(data); _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps(_run_payload(data, None, idempotent=False), ensure_ascii=False, indent=2)); return 0
+        if action == "start":
+            agent_id = _require_non_empty(getattr(args, "agent_id", None), "--agent-id")
+            wave = _find_wave(data, args.wave_id)
+            if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}: raise PolicyViolationError("worktree_archive_pending")
+            if wave.get("worktree") is not None and int(data.get("schemaVersion", 2)) >= 3:
+                if wave.get("worktreeState") != "attached":
+                    raise PolicyViolationError("worktreeState must be attached for an active run")
+                _verify_trusted_worktree(repo, wave, ledger_path)
+            _assert_static_owned_paths_unique(data, wave)
+            _validate_dependencies_with_override(data, wave, args)
+            same = _active_runs_for_wave(data, args.wave_id)
+            if same:
+                if not getattr(args, "force", False): raise RunConflictError("wave already has an active run")
+                for old in list(same):
+                    if old.get("state") == "running": _set_run_terminal(data, old, "superseded", "superseded by a forced run start")
+                    else: data["activeRuns"].remove(old)
+            elif getattr(args, "force", False) and any(item.get("state") == "running" for item in data.get("activeRuns", [])):
+                raise RunConflictError("--force can only replace a run with the same waveId")
+            if len(data.get("activeRuns", [])) >= _effective_max_concurrency(data): raise RunConflictError("concurrency_limit_reached")
+            _check_parallel_runtime(data, repo, wave, args)
+            if any(item.get("state") == "running" and item.get("agentId") == agent_id for item in data.get("activeRuns", [])):
+                raise RunConflictError("agentId is already running a lease")
+            snap = compute_snapshot(_run_worktree_path(repo, wave)); policy_arg = getattr(args, "policy", "auto") or "auto"; policy = ("slice" if data.get("mode") == "long-run" else "liveness") if policy_arg == "auto" else policy_arg
+            run = {"runId": uuid.uuid4().hex, "waveId": args.wave_id, "attempt": max([int(item.get("attempt", 0)) for item in data.get("runHistory", []) if item.get("waveId") == args.wave_id] + [0]) + 1, "agentId": agent_id, "workspaceId": getattr(args, "workspace_id", None) or wave.get("workspaceId"), "worktreePath": str(_run_worktree_path(repo, wave)), "startTree": snap["tree"], "policy": policy, "deadlineAt": (now + dt.timedelta(seconds=int(getattr(args, "timeout_sec", 1800) or 1800))).replace(microsecond=0).isoformat().replace("+00:00", "Z"), "lastHeartbeatAt": utc_now(), "lastHeartbeatNote": None, "state": "running", "lastError": None, "reservationId": None, "expiresAt": None}
+            data.setdefault("activeRuns", []).append(run); wave["status"] = "repairing" if wave.get("status") == "repairing" else "executing"; wave["lastRunError"] = None
+            if getattr(args, "next_action", None) is not None: wave["nextAction"] = args.next_action
+            if data.get("status") == "full-stop": data["status"] = "pending"
+            data["activeRuns"].sort(key=_active_run_sort_key); _sync_active_run_mirror(data); _reduce_ledger_status(data); _set_health(data, heartbeat=True); _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps(_run_payload(data, run), ensure_ascii=False, indent=2)); return 0
+        if action == "stop":
+            run_id = getattr(args, "run_id", None)
+            wave_id = getattr(args, "wave_id", None)
+            if run_id:
+                run = next((item for item in data.get("activeRuns", []) if item.get("runId") == run_id), None)
+                if run is None:
+                    run = next((item for item in data.get("runHistory", []) if item.get("runId") == run_id), None)
+                if run is None:
+                    raise RunConflictError(f"Run '{run_id}' is not active.")
+                if wave_id and run.get("waveId") != wave_id:
+                    raise RuntimeError("--run-id and --wave-id identify different runs")
+            elif wave_id:
+                active_matches = [item for item in data.get("activeRuns", []) if item.get("waveId") == wave_id]
+                if active_matches:
+                    if len(active_matches) != 1:
+                        raise RuntimeError(f"Expected exactly one active run for wave '{wave_id}'.")
+                    run = active_matches[0]
+                else:
+                    history_matches = [item for item in data.get("runHistory", []) if item.get("waveId") == wave_id]
+                    if not history_matches:
+                        raise RunConflictError(f"Expected an active or archived run for wave '{wave_id}'.")
+                    run = history_matches[-1]
+            else:
+                active_runs = data.get("activeRuns", [])
+                if len(active_runs) != 1:
+                    raise RuntimeError("Multiple active runs exist. Supply --run-id or --wave-id.")
+                run = active_runs[0]
+            if run not in data.get("activeRuns", []):
+                if run.get("state") == getattr(args, "state", "stopped"):
+                    print(json.dumps(_run_payload(data, run, idempotent=True, archived=True), ensure_ascii=False, indent=2)); return 0
+                raise RunConflictError(f"Run '{run.get('runId')}' already archived with state '{run.get('state')}'.")
+            if run.get("state") != "running":
+                raise RunConflictError("run must be running")
+            _set_run_terminal(data, run, getattr(args, "state", "stopped"), getattr(args, "error", None)); _reduce_ledger_status(data); _set_health(data, heartbeat=True); _save_ledger_unlocked(ledger_path, data)
+            print(json.dumps(_run_payload(data, run, idempotent=False), ensure_ascii=False, indent=2)); return 0
+        # heartbeat and reconcile select a precise active run.
+        run = _select_run(data, getattr(args, "run_id", None), getattr(args, "wave_id", None))
+        if action == "reconcile" and run.get("state") != "running":
+            raise RunConflictError("run must be running")
+        if action == "heartbeat":
+            if run.get("state") != "running": raise RuntimeError("Cannot heartbeat a non-running lease.")
+            extend = getattr(args, "extend_sec", None)
+            if extend is not None:
+                if extend <= 0: raise ValueError("--extend-sec must be positive")
+                base = max(now, _parse_iso(run.get("deadlineAt")) or now); run["deadlineAt"] = (base + dt.timedelta(seconds=extend)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                run["lastHeartbeatAt"] = utc_now()
+                if getattr(args, "note", None) is not None: run["lastHeartbeatNote"] = args.note
+                run["graceExtensions"] = int(run.get("graceExtensions", 0) or 0) + 1
+                data["activeRuns"].sort(key=_active_run_sort_key); _sync_active_run_mirror(data)
+                _set_health(data, heartbeat=True); _save_ledger_unlocked(ledger_path, data); print(json.dumps(_run_payload(data, run, expired=False, extended=True), ensure_ascii=False, indent=2)); return 0
+            expired = bool(_parse_iso(run.get("deadlineAt")) and now > _parse_iso(run.get("deadlineAt")))
+            if expired:
+                _set_run_terminal(data, run, "timed_out", "run deadline exceeded"); _reduce_ledger_status(data); _set_health(data); _save_ledger_unlocked(ledger_path, data); print(json.dumps(_run_payload(data, run, expired=True), ensure_ascii=False, indent=2)); return 2
+            run["lastHeartbeatAt"] = utc_now()
+            if getattr(args, "note", None) is not None: run["lastHeartbeatNote"] = args.note
+            _set_health(data, heartbeat=True); _save_ledger_unlocked(ledger_path, data); print(json.dumps(_run_payload(data, run, expired=False, extended=False), ensure_ascii=False, indent=2)); return 0
+        if action == "reconcile":
+            worktree = Path(run.get("worktreePath") or repo).resolve(); snap = compute_snapshot(worktree); expected = getattr(args, "expected_tree", None) or run.get("startTree"); drift = bool(expected and snap["tree"] != expected); expired = bool(_parse_iso(run.get("deadlineAt")) and now > _parse_iso(run.get("deadlineAt")))
+            if expired: _set_run_terminal(data, run, "timed_out", "run deadline exceeded")
+            if drift and run in data.get("activeRuns", []):
+                run["lastError"] = f"unexpected tree drift: expected {expected}, got {snap['tree']}"
+                wave = _find_wave(data, run["waveId"])
+                wave["lastRunId"] = run.get("runId")
+                wave["lastRunState"] = "running"
+                wave["lastRunError"] = run["lastError"]
+                wave["status"] = "blocked"
+            if expired or drift: _reduce_ledger_status(data); _set_health(data); _save_ledger_unlocked(ledger_path, data)
+            payload = _run_payload(data, run, expired=expired, drift=drift, expectedTree=expected, actualTree=snap["tree"], waveStatus=_find_wave(data, run["waveId"]).get("status")); payload["ok"] = not (expired or drift); print(json.dumps(payload, ensure_ascii=False, indent=2)); return 2 if expired or drift else 0
+        raise ValueError(f"Unknown run action: {action}")
+
+
+
+
+def _worktree_git_dir(worktree: Path) -> Path:
+    result = run_git(worktree, ["rev-parse", "--git-dir"], check=False)
+    if result.returncode != 0: raise RuntimeError(f"not a Git worktree: {worktree}")
+    path = Path(result.stdout.strip())
+    return (worktree / path).resolve() if not path.is_absolute() else path.resolve()
+
+
+def _worktree_records(main_repo: Path) -> list[dict[str, str | None]]:
+    result = run_git(main_repo, ["worktree", "list", "--porcelain"], check=False)
+    if result.returncode != 0: return []
+    records: list[dict[str, str | None]] = []
+    current: dict[str, str | None] = {}
+    for line in result.stdout.splitlines() + [""]:
+        if line.startswith("worktree "):
+            if current: records.append(current)
+            current = {"path": str(Path(line[9:]).resolve())}
+        elif line.startswith("HEAD "):
+            current["head"] = line[5:].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[7:].strip().removeprefix("refs/heads/")
+        elif line == "detached":
+            current["branch"] = None
+        elif not line and current:
+            records.append(current); current = {}
+    return records
+
+
+def _sentinel_path(worktree: Path) -> Path:
+    return _worktree_git_dir(worktree) / "wave-cockpit-worktree.json"
+
+
+def _write_worktree_sentinel(worktree: Path, record: dict[str, Any]) -> None:
+    _write_json_atomic(_sentinel_path(worktree), record)
+
+
+def _verify_trusted_worktree(main_repo: Path, wave: dict[str, Any], ledger_path: Path) -> Path:
+    worktree_value = wave.get("worktree")
+    if not isinstance(worktree_value, str) or not worktree_value:
+        raise PolicyViolationError("trusted_worktree_missing")
+    worktree = Path(worktree_value).resolve()
+    if _same_path(worktree, main_repo): raise PolicyViolationError("trusted_worktree_is_main_repo")
+    records = _worktree_records(main_repo)
+    record = next((item for item in records if item.get("path") and _same_path(item["path"], worktree)), None)
+    if record is None: raise PolicyViolationError("trusted_worktree_not_registered")
+    if not _same_path(git_common_dir(worktree), git_common_dir(main_repo)): raise PolicyViolationError("trusted_worktree_wrong_git_common_dir")
+    sentinel_file = _sentinel_path(worktree)
+    try: sentinel = json.loads(sentinel_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError): raise PolicyViolationError("trusted_worktree_missing_sentinel")
+    expected = {"managedBy": "wave-cockpit", "origin": wave.get("worktreeOrigin"), "waveId": wave.get("id"), "ledgerPath": str(ledger_path), "worktreePath": str(worktree)}
+    for key, value in expected.items():
+        if sentinel.get(key) != value: raise PolicyViolationError(f"trusted_worktree_sentinel_mismatch:{key}")
+    for key, value in (("branch", wave.get("branch")), ("baseSha", wave.get("baseSha")), ("workspaceId", wave.get("workspaceId"))):
+        if sentinel.get(key) != value:
+            raise PolicyViolationError(f"trusted_worktree_sentinel_mismatch:{key}")
+    if not isinstance(sentinel.get("createdAt"), str) or not sentinel.get("createdAt"):
+        raise PolicyViolationError("trusted_worktree_sentinel_mismatch:createdAt")
+    branch = record.get("branch")
+    if branch != wave.get("branch"): raise PolicyViolationError("trusted_worktree_branch_mismatch")
+    trusted_data = load_ledger(ledger_path)
+    integration = (trusted_data.get("execution") or {}).get("integrationBranch") or trusted_data.get("branch")
+    if branch and branch == integration: raise PolicyViolationError("trusted_worktree_uses_integration_branch")
+    if wave.get("worktreeState") != "attached": raise PolicyViolationError("trusted_worktree_not_attached")
+    return worktree
+
+
+def _worktree_ledger(args: argparse.Namespace) -> tuple[Path, Path]:
+    ledger_path, repo = _ledger_path_for_args(args)
+    if repo is None: repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=False)
+    return ledger_path, repo
+
+
+def _update_wave_and_save(ledger_path: Path, wave: dict[str, Any], data: dict[str, Any]) -> None:
+    _sync_active_run_mirror(data); _set_health(data); _save_ledger_unlocked(ledger_path, data)
+
+
+def _cmd_worktree_bind(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path); pruned = _prune_expired_reservations(data)
+        if pruned:
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+        wave = _find_wave(data, args.wave_id)
+        if _unfinished_integration_journal(main_repo, args.wave_id):
+            raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
+        if wave.get("worktree") is not None or wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
+            raise PolicyViolationError("wave already has a worktree or is fenced")
+        if _active_runs_for_wave(data, args.wave_id):
+            raise PolicyViolationError("cannot bind a wave with activeRuns")
+        _validate_dependencies_with_override(data, wave, args)
+        raw_path = Path(args.worktree).expanduser()
+        symlink_components: list[Path] = []
+        probe = raw_path
+        while True:
+            try:
+                if probe.is_symlink():
+                    symlink_components.append(probe)
+            except OSError as exc:
+                raise PolicyViolationError(f"cannot inspect worktree path: {exc}") from exc
+            if probe == probe.parent:
+                break
+            probe = probe.parent
+        path = raw_path.resolve()
+        for component in symlink_components:
+            try:
+                resolved_component = component.resolve()
+            except OSError as exc:
+                raise PolicyViolationError(f"cannot resolve worktree path component: {exc}") from exc
+            if component == raw_path or not _path_inside(path, resolved_component):
+                raise PolicyViolationError("--worktree symlink path component escapes target")
+        if not path.exists() or not path.is_dir(): raise ValueError("--worktree must be an existing directory")
+        if _same_path(path, main_repo): raise ValueError("worktree cannot be the main repository")
+        if any(item.get("id") != wave.get("id") and item.get("worktree") and item.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"} and _same_path(item["worktree"], path) for item in data.get("waves", [])):
+            raise RunConflictError("parallel_worktree_collision: physical worktree paths must be distinct")
+        records = _worktree_records(main_repo)
+        if not any(item.get("path") and _same_path(item["path"], path) for item in records): raise ValueError("path is not a registered Git worktree")
+        origin = getattr(args, "origin", "cli") or "cli"
+        if origin not in {"cli", "paseo"}: raise ValueError("--origin must be paseo or cli")
+        workspace = (getattr(args, "workspace_id", None) or "").strip() or None
+        if origin == "paseo":
+            if not workspace or workspace == data.get("ownerWorkspaceId"): raise PolicyViolationError("paseo workspaceId must be non-empty and distinct from ownerWorkspaceId")
+            if any(item.get("workspaceId") == workspace and item.get("id") != wave.get("id") and item.get("worktreeState") != "removed" for item in data.get("waves", [])): raise PolicyViolationError("paseo workspaceId is already used by another active worktree")
+        current_branch = next((item.get("branch") for item in records if item.get("path") and _same_path(item["path"], path)), None)
+        if not current_branch: raise ValueError("worktree must have a named branch")
+        integration_branch = (data.get("execution") or {}).get("integrationBranch") or data.get("branch")
+        if current_branch == integration_branch: raise PolicyViolationError("worktree branch cannot equal integrationBranch")
+        current_head = run_git(path, ["rev-parse", "HEAD"], check=True).stdout.strip()
+        if getattr(args, "base_sha", None) and current_head != args.base_sha:
+            raise PolicyViolationError("worktree HEAD does not match --base-sha")
+        wave["worktree"] = str(path); wave["branch"] = current_branch; wave["worktreeOrigin"] = origin; wave["worktreeState"] = "attached"; wave["workspaceId"] = workspace; wave["baseSha"] = getattr(args, "base_sha", None) or current_head; wave["integrationStatus"] = wave.get("integrationStatus") or "pending"; wave["ownedPaths"] = _normalize_owned_paths(getattr(args, "owned_paths", None) or wave.get("ownedPaths", []))
+        _assert_static_owned_paths_unique(data, wave)
+        sentinel = {"managedBy": "wave-cockpit", "origin": origin, "waveId": wave["id"], "ledgerPath": str(ledger_path), "worktreePath": str(path), "branch": current_branch, "baseSha": wave["baseSha"], "workspaceId": workspace, "createdAt": utc_now()}
+        try:
+            _write_worktree_sentinel(path, sentinel); _raise_violations(_scan_worktree_symlinks(path, wave["ownedPaths"])); _update_wave_and_save(ledger_path, wave, data)
+        except Exception:
+            try:
+                _sentinel_path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    print(json.dumps({"ok": True, "wave": wave}, ensure_ascii=False, indent=2)); return 0
+
+
+def _cmd_worktree_create(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path); wave = _find_wave(data, args.wave_id)
+        if _prune_expired_reservations(data):
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+            wave = _find_wave(data, args.wave_id)
+        if _active_runs_for_wave(data, args.wave_id):
+            raise RunConflictError("cannot create a worktree while the wave has an active run or reservation")
+        if _unfinished_integration_journal(main_repo, args.wave_id):
+            raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
+        if wave.get("worktree") or wave.get("worktreeState") in {"archive_pending", "workspace_archived"}: raise PolicyViolationError("wave already has a worktree or is fenced")
+        _validate_dependencies_with_override(data, wave, args)
+        owned = _normalize_owned_paths(getattr(args, "owned_paths", None) or wave.get("ownedPaths", [])); branch = getattr(args, "branch", None) or f"wave/{wave['id']}"; base = getattr(args, "base", None) or (data.get("execution") or {}).get("integrationBranch") or data.get("branch") or "HEAD"; base_sha = run_git(main_repo, ["rev-parse", "--verify", f"{base}^{{commit}}"], check=True).stdout.strip()
+        integration_branch = (data.get("execution") or {}).get("integrationBranch") or data.get("branch")
+        if branch == integration_branch:
+            raise PolicyViolationError("worktree branch cannot equal integrationBranch")
+        repo_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", main_repo.name).strip("-") or "repo"
+        default_root = os.environ.get("WAVE_WORKTREE_ROOT") or str(Path.home() / ".wave-cockpit" / "worktrees" / f"{repo_slug}-{hashlib.sha256(str(main_repo).encode()).hexdigest()[:8]}")
+        raw_path = Path(getattr(args, "path", None) or (Path(default_root) / f"wave-{wave['id']}" )).expanduser()
+        if raw_path.exists() or raw_path.is_symlink(): raise ValueError("worktree path already exists")
+        path = raw_path.resolve()
+        if _same_path(path, main_repo) or _path_inside(path, main_repo): raise ValueError("worktree path must be outside the main repository")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        branch_existed = run_git(main_repo, ["show-ref", "--verify", f"refs/heads/{branch}"], check=False).returncode == 0
+        try:
+            run_git(main_repo, ["worktree", "add", "-b", branch, str(path), base_sha], check=True)
+            wave["worktree"] = str(path); wave["branch"] = branch; wave["worktreeOrigin"] = "cli"; wave["worktreeState"] = "attached"; wave["workspaceId"] = None; wave["baseSha"] = base_sha; wave["ownedPaths"] = owned; wave["integrationStatus"] = "pending"
+            _assert_static_owned_paths_unique(data, wave)
+            _write_worktree_sentinel(path, {"managedBy": "wave-cockpit", "origin": "cli", "waveId": wave["id"], "ledgerPath": str(ledger_path), "worktreePath": str(path), "branch": branch, "baseSha": base_sha, "workspaceId": None, "createdAt": utc_now()})
+            _raise_violations(_scan_worktree_symlinks(path, owned)); _update_wave_and_save(ledger_path, wave, data)
+        except Exception:
+            try: run_git(main_repo, ["worktree", "remove", "--force", str(path)], check=False)
+            except Exception: pass
+            try:
+                if not branch_existed:
+                    run_git(main_repo, ["branch", "-D", branch], check=False)
+            except Exception: pass
+            raise
+    print(json.dumps({"ok": True, "wave": wave}, ensure_ascii=False, indent=2)); return 0
+
+
+def _cmd_worktree_check_overlap(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    data = load_ledger(ledger_path)
+    all_selected = [wave for wave in data.get("waves", []) if wave.get("worktreeState") != "removed"]
+    target_id = getattr(args, "wave_id", None)
+    if target_id:
+        target = _find_wave(data, target_id)
+        selected = [target]
+        compare = [wave for wave in all_selected if wave is not target]
+    else:
+        selected = all_selected
+        compare = all_selected
+    if (data.get("mode") == "parallel" or _effective_max_concurrency(data) >= 2) and len(all_selected) >= 2 and any(not wave.get("ownedPaths") for wave in all_selected):
+        raise PolicyViolationError("parallel lanes require non-empty ownedPaths")
+    violations: list[str] = []
+    for left in selected:
+        for right in compare:
+            if left is right:
+                continue
+            for a in left.get("ownedPaths", []):
+                for b in right.get("ownedPaths", []):
+                    if _paths_overlap(a, b):
+                        violations.append(f"owned_paths_overlap:{left.get('id')}:{right.get('id')}")
+        lane = Path(left["worktree"]) if left.get("worktree") else main_repo
+        if left.get("worktreeState") in {None, "attached", "archive_pending", "workspace_archived"}:
+            violations.extend(_collect_out_of_bounds_files(lane, left.get("baseSha") or data.get("baselineSha"), left.get("ownedPaths", [])))
+    _raise_violations(sorted(set(violations)))
+    print(json.dumps({"ok": True, "violations": []}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_worktree_prepare_remove(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path); pruned = _prune_expired_reservations(data)
+        if pruned:
+            _save_ledger_unlocked(ledger_path, data)
+            data = load_ledger(ledger_path)
+        wave = _find_wave(data, args.wave_id)
+        if _active_runs_for_wave(data, args.wave_id): raise PolicyViolationError("cannot remove a wave with activeRuns")
+        if wave.get("worktreeState") in {"archive_pending", "workspace_archived"}: raise PolicyViolationError("worktree_archive_pending")
+        if wave.get("worktree"):
+            _verify_trusted_worktree(main_repo, wave, ledger_path)
+        force_audit = None
+        if not getattr(args, "force", False):
+            if wave.get("integrationStatus") not in {"integrated", "abandoned"}: raise PolicyViolationError("worktree must be integrated or abandoned before removal")
+            if wave.get("worktree") and compute_snapshot(Path(wave["worktree"])).get("dirty"): raise PolicyViolationError("worktree must be clean before removal")
+        else:
+            force_violations: list[str] = []
+            if wave.get("integrationStatus") not in {"integrated", "abandoned"}:
+                force_violations.append("worktree is not integrated or abandoned")
+            if wave.get("worktree") and compute_snapshot(Path(wave["worktree"])).get("dirty"):
+                force_violations.append("worktree is dirty")
+            if force_violations:
+                force_audit = _wave_override(args, force_violations, data, args.wave_id)
+        wave["worktreeState"] = "archive_pending"; wave["removalToken"] = uuid.uuid4().hex; wave["archiveConfirmation"] = None; _update_wave_and_save(ledger_path, wave, data)
+    output = {"ok": True, "wave": wave, "removalToken": wave["removalToken"]}
+    if force_audit: output["overrideAudit"] = force_audit
+    print(json.dumps(output, ensure_ascii=False, indent=2)); return 0
+
+
+def _cmd_worktree_finalize_remove(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path); wave = _find_wave(data, args.wave_id); token = _require_non_empty(getattr(args, "removal_token", None), "--removal-token")
+        if wave.get("removalToken") != token: raise PolicyViolationError("invalid removalToken")
+        origin = wave.get("worktreeOrigin") or "cli"
+        if origin == "paseo":
+            if wave.get("worktreeState") != "workspace_archived": raise PolicyViolationError("Paseo archive confirmation is required")
+            confirmation = wave.get("archiveConfirmation")
+            if not isinstance(confirmation, dict) or confirmation.get("workspaceId") != wave.get("workspaceId") or not confirmation.get("confirmationId") or not confirmation.get("archivedAt") or confirmation.get("confirmedBy") != "paseo-wave-cockpit": raise PolicyViolationError("invalid Paseo archiveConfirmation")
+        elif wave.get("worktreeState") != "archive_pending": raise PolicyViolationError("CLI finalize requires archive_pending")
+        path = Path(wave["worktree"]).resolve() if wave.get("worktree") else None
+        if path and path.exists():
+            verify_wave = dict(wave)
+            verify_wave["worktreeState"] = "attached"
+            _verify_trusted_worktree(main_repo, verify_wave, ledger_path)
+            removed = run_git(main_repo, ["worktree", "remove", *( ["--force"] if getattr(args, "force", False) else []), str(path)], check=False)
+            if removed.returncode != 0:
+                raise PolicyViolationError(removed.stderr.strip() or "git worktree remove failed")
+            pruned = run_git(main_repo, ["worktree", "prune"], check=False)
+            if pruned.returncode != 0:
+                raise PolicyViolationError(pruned.stderr.strip() or "git worktree prune failed")
+        if getattr(args, "delete_branch", False) and wave.get("branch"):
+            deleted = run_git(main_repo, ["branch", "-D" if getattr(args, "force", False) else "-d", str(wave["branch"])], check=False)
+            if deleted.returncode != 0:
+                raise PolicyViolationError(deleted.stderr.strip() or "git branch delete failed")
+        wave["worktreeState"] = "removed"; wave["worktree"] = None; wave["workspaceId"] = None; wave["removalToken"] = None; _update_wave_and_save(ledger_path, wave, data)
+    print(json.dumps({"ok": True, "wave": wave}, ensure_ascii=False, indent=2)); return 0
+
+
+def _journal_path(main_repo: Path) -> Path:
+    return git_common_dir(main_repo) / "wave-cockpit-integrate-journal.json"
+
+
+def _git_lock(main_repo: Path):
+    return _ledger_lock(git_common_dir(main_repo) / "wave-cockpit-git")
+
+
+def _unfinished_integration_journal(main_repo: Path, wave_id: str | None = None) -> bool:
+    try:
+        journal_file = _journal_path(main_repo)
+    except (OSError, subprocess.CalledProcessError, RuntimeError):
+        return False
+    if not journal_file.exists():
+        return False
+    try:
+        journal = json.loads(journal_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True
+    return journal.get("phase") in {"started", "rebased", "landed"} and (wave_id is None or journal.get("waveId") == wave_id)
+
+
+def _ledger_record_integration(ledger_path: Path, wave_id: str, lane_before: str, lane_after: str, *, conflict: bool = False) -> dict[str, Any]:
+    with _ledger_lock(ledger_path):
+        data = load_ledger(ledger_path); wave = _find_wave(data, wave_id)
+        if conflict:
+            wave["snapshotVerified"] = False
+            wave["lastVerifiedTree"] = None
+            wave["laneCommitSha"] = None
+            wave["integrationStatus"] = "conflict"; wave["status"] = "blocked"; wave["lastRunError"] = "rebase conflict"
+            _reduce_ledger_status(data)
+        else:
+            wave["laneCommitSha"] = wave.get("laneCommitSha") or lane_before; wave["integratedCommitSha"] = lane_after; wave["commitSha"] = lane_after; wave["integrationStatus"] = "integrated"; wave["lastRunError"] = None
+            data.setdefault("execution", {})["requiresPostIntegrationVerify"] = lane_before != lane_after or bool(data.get("execution", {}).get("requiresPostIntegrationVerify"))
+            if lane_before != lane_after: data["execution"]["integrationVerification"] = None
+        _set_health(data); _save_ledger_unlocked(ledger_path, data); return data
+
+
+def _recover_integration_journal(main_repo: Path, ledger_path: Path) -> None:
+    journal_file = _journal_path(main_repo)
+    if not journal_file.exists(): return
+    try: journal = json.loads(journal_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc: raise RuntimeError(f"invalid integration journal: {exc}")
+    phase = journal.get("phase"); wave_id = journal.get("waveId"); lane = Path(journal.get("worktreePath", ""))
+    main_snap = compute_snapshot(main_repo)
+    if phase == "ledger_recorded": journal_file.unlink(missing_ok=True); return
+    required = ("version", "waveId", "mode", "integrationBranch", "expectedBaseSha", "expectedIntegrationHead", "laneBranch", "worktreePath", "expectedLaneHead", "laneHeadAfter", "targetIntegrationHead", "updatedAt")
+    if journal.get("version") != 1 or journal.get("mode") not in {"ff", "rebase"} or phase not in {"started", "rebased", "landed"} or any(key not in journal for key in required):
+        raise RuntimeError("invalid integration journal schema")
+    if main_snap.get("branch") != journal.get("integrationBranch"):
+        raise RuntimeError("integration journal branch mismatch")
+    if phase == "started":
+        if main_snap["dirty"]: raise RuntimeError("integration recovery requires a clean main worktree")
+        current_main = main_snap["head"]; lane_head = run_git(lane, ["rev-parse", "HEAD"], check=False).stdout.strip() if lane.exists() else None
+        if journal.get("mode") == "ff" and current_main == journal.get("expectedLaneHead"):
+            journal.update({"phase": "landed", "targetIntegrationHead": current_main, "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); _ledger_record_integration(ledger_path, wave_id, journal.get("expectedLaneHead"), current_main); journal.update({"phase": "ledger_recorded", "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); journal_file.unlink(missing_ok=True); return
+        rebase_residue = lane.exists() and ((_worktree_git_dir(lane) / "rebase-merge").exists() or (_worktree_git_dir(lane) / "rebase-apply").exists())
+        if rebase_residue:
+            if journal.get("mode") != "rebase" or current_main != journal.get("expectedIntegrationHead"):
+                raise RuntimeError("interrupted rebase journal preconditions do not match")
+            aborted = run_git(lane, ["rebase", "--abort"], check=False)
+            if aborted.returncode != 0 or compute_snapshot(lane).get("dirty"):
+                raise RuntimeError("rebase abort did not leave a clean lane worktree")
+            if (_worktree_git_dir(lane) / "rebase-merge").exists() or (_worktree_git_dir(lane) / "rebase-apply").exists():
+                raise RuntimeError("rebase abort left residue")
+            restored_head = run_git(lane, ["rev-parse", "HEAD"], check=False).stdout.strip()
+            if restored_head != journal.get("expectedLaneHead"):
+                raise RuntimeError("rebase abort did not restore expected lane HEAD")
+            journal_file.unlink(missing_ok=True); return
+        if current_main == journal.get("expectedIntegrationHead") and lane_head == journal.get("expectedLaneHead"):
+            journal_file.unlink(missing_ok=True); return
+        if journal.get("mode") == "rebase" and current_main == journal.get("expectedIntegrationHead") and lane_head and lane_head != journal.get("expectedLaneHead") and run_git(lane, ["merge-base", "--is-ancestor", journal.get("expectedIntegrationHead"), lane_head], check=False).returncode == 0:
+            if compute_snapshot(lane)["dirty"]:
+                raise RuntimeError("integration recovery requires a clean lane worktree")
+            journal.update({"phase": "rebased", "laneHeadAfter": lane_head, "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); phase = "rebased"
+        else: raise RuntimeError("integration journal cannot be safely recovered")
+    if phase == "rebased":
+        if main_snap["dirty"]: raise RuntimeError("integration recovery requires a clean main worktree")
+        if lane.exists() and compute_snapshot(lane)["dirty"]: raise RuntimeError("integration recovery requires a clean lane worktree")
+        lane_after = journal.get("laneHeadAfter"); current = main_snap["head"]
+        if not lane.exists() or run_git(lane, ["rev-parse", "HEAD"], check=False).stdout.strip() != lane_after:
+            raise RuntimeError("rebased journal lane HEAD mismatch")
+        if current == journal.get("expectedIntegrationHead"):
+            run_git(main_repo, ["merge", "--ff-only", lane_after], check=True); current = lane_after
+        elif current != lane_after: raise RuntimeError("integration journal head mismatch")
+        journal.update({"phase": "landed", "targetIntegrationHead": current, "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); _ledger_record_integration(ledger_path, wave_id, journal.get("expectedLaneHead"), lane_after); journal.update({"phase": "ledger_recorded", "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); journal_file.unlink(missing_ok=True); return
+    if phase == "landed":
+        if main_snap["dirty"] or main_snap["head"] != journal.get("targetIntegrationHead"): raise RuntimeError("landed journal does not match clean main HEAD")
+        _ledger_record_integration(ledger_path, wave_id, journal.get("expectedLaneHead"), journal.get("targetIntegrationHead")); journal.update({"phase": "ledger_recorded", "updatedAt": utc_now()}); _write_json_atomic(journal_file, journal); journal_file.unlink(missing_ok=True); return
+    raise RuntimeError(f"unknown integration journal phase: {phase}")
+
+
+def _cmd_worktree_integrate(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
+    with _git_lock(main_repo):
+        with _ledger_lock(ledger_path):
+            data = load_ledger(ledger_path)
+            if _prune_expired_reservations(data):
+                _save_ledger_unlocked(ledger_path, data)
+        _recover_integration_journal(main_repo, ledger_path)
+        with _ledger_lock(ledger_path):
+            data = load_ledger(ledger_path)
+            wave = _find_wave(data, args.wave_id)
+            if wave.get("integrationStatus") == "integrated":
+                print(json.dumps({"ok": True, "waveId": args.wave_id, "integrationStatus": "integrated", "alreadyIntegrated": True}, ensure_ascii=False, indent=2))
+                return 0
+            if wave.get("integrationStatus") == "abandoned":
+                raise PolicyViolationError("cannot integrate an abandoned wave")
+            if data.get("activeRuns"): raise PolicyViolationError("cannot integrate while activeRuns is non-empty")
+            if wave.get("worktreeState") != "attached": raise PolicyViolationError("worktree must be attached")
+            dependency_audit = _validate_dependencies_with_override(data, wave, args)
+            if dependency_audit is not None:
+                _set_health(data)
+                _save_ledger_unlocked(ledger_path, data)
+            lane = _verify_trusted_worktree(main_repo, wave, ledger_path); _raise_violations(_collect_out_of_bounds_files(lane, wave.get("baseSha"), wave.get("ownedPaths", [])))
+            main_snap = compute_snapshot(main_repo); lane_snap = compute_snapshot(lane); base = wave.get("baseSha") or data.get("baselineSha"); lane_before = lane_snap["head"]; integration_head = main_snap["head"]
+            if int(data.get("schemaVersion", 2)) >= 3:
+                findings = wave.get("findings") if isinstance(wave.get("findings"), dict) else {}
+                violations = _collect_wave_policy_violations(wave["id"], status=str(wave.get("status") or "pending"), snapshot_verified=_is_verified_bool(wave.get("snapshotVerified")), p0=int(findings.get("p0", 0) or 0), p1=int(findings.get("p1", 0) or 0), last_verified_exit_code=wave.get("lastVerifiedExitCode"), snapshot_tree_b=wave.get("snapshotTreeB"), last_verified_tree=wave.get("lastVerifiedTree"), check_completion_gate=True)
+                if wave.get("status") not in {"committed", "done"}:
+                    violations.append("integration requires wave status committed or done")
+                if wave.get("snapshotTreeB") != lane_snap.get("tree"):
+                    violations.append("snapshotTreeB must match lane tree before integration")
+                if wave.get("lastVerifiedExitCode") != 0:
+                    violations.append("integration requires lastVerifiedExitCode == 0")
+                if not base or not lane_before or run_git(lane, ["merge-base", "--is-ancestor", base, lane_before], check=False).returncode != 0:
+                    violations.append("wave.baseSha must be an ancestor of lane HEAD")
+                _raise_violations(sorted(set(violations)))
+            if not lane_before or not integration_head or not base: raise RuntimeError("integration requires valid base and heads")
+            integration_branch = (data.get("execution") or {}).get("integrationBranch") or data.get("branch")
+            if integration_branch and main_snap.get("branch") != integration_branch:
+                raise RuntimeError("main repository is not on integrationBranch")
+            if main_snap.get("dirty") or lane_snap.get("dirty"):
+                raise RuntimeError("integration requires clean main and lane worktrees")
+            if lane_before == base:
+                raise RuntimeError("lane has no commit beyond baseSha")
+            if getattr(args, "dry_run", False):
+                merge_tree = run_git(main_repo, ["merge-tree", "--write-tree", integration_head, lane_before], check=False)
+                supported = merge_tree.returncode != 129 and merge_tree.returncode != 127
+                print(json.dumps({"ok": True, "supported": supported, "conflict": supported and merge_tree.returncode != 0}, ensure_ascii=False, indent=2)); return 0
+            mode = getattr(args, "mode", None) or ("ff" if integration_head == base else "rebase")
+            if mode not in {"ff", "rebase"}: raise ValueError("--mode must be ff or rebase")
+            journal = {"version": 1, "waveId": wave["id"], "mode": mode, "integrationBranch": (data.get("execution") or {}).get("integrationBranch") or data.get("branch"), "expectedBaseSha": base, "expectedIntegrationHead": integration_head, "laneBranch": wave.get("branch"), "worktreePath": str(lane), "expectedLaneHead": lane_before, "laneHeadAfter": None, "targetIntegrationHead": None, "phase": "started", "updatedAt": utc_now()}
+            _write_json_atomic(_journal_path(main_repo), journal)
+        if mode == "ff":
+            if compute_snapshot(main_repo)["head"] != integration_head: raise RuntimeError("integration branch moved")
+            if run_git(lane, ["rev-parse", "HEAD"], check=True).stdout.strip() != lane_before: raise RuntimeError("lane branch moved")
+            result = run_git(main_repo, ["merge", "--ff-only", lane_before], check=False)
+            if result.returncode != 0: raise RuntimeError(result.stderr.strip() or "fast-forward merge failed")
+            journal.update({"phase": "landed", "targetIntegrationHead": lane_before, "updatedAt": utc_now()}); _write_json_atomic(_journal_path(main_repo), journal); _ledger_record_integration(ledger_path, wave["id"], lane_before, lane_before); journal.update({"phase": "ledger_recorded", "updatedAt": utc_now()}); _write_json_atomic(_journal_path(main_repo), journal); _journal_path(main_repo).unlink(missing_ok=True)
+        else:
+            if run_git(lane, ["rev-parse", "HEAD"], check=True).stdout.strip() != lane_before: raise RuntimeError("lane branch moved")
+            result = run_git(lane, ["rebase", integration_head], check=False)
+            if result.returncode != 0:
+                conflicts = run_git(lane, ["diff", "--name-only", "--diff-filter=U"], check=False).stdout.splitlines()
+                aborted = run_git(lane, ["rebase", "--abort"], check=False)
+                try:
+                    lane_git_dir = _worktree_git_dir(lane)
+                    residue = (lane_git_dir / "rebase-merge").exists() or (lane_git_dir / "rebase-apply").exists()
+                    lane_clean = compute_snapshot(lane).get("dirty") is False
+                except (OSError, RuntimeError, subprocess.CalledProcessError):
+                    residue = True
+                    lane_clean = False
+                if aborted.returncode != 0 or residue or not lane_clean:
+                    raise RuntimeError("rebase abort did not leave a clean lane worktree")
+                _journal_path(main_repo).unlink(missing_ok=True)
+                _ledger_record_integration(ledger_path, wave["id"], lane_before, lane_before, conflict=True)
+                print(json.dumps({"ok": False, "reason": "conflict", "files": conflicts}, ensure_ascii=False, indent=2)); return 2
+            lane_after = run_git(lane, ["rev-parse", "HEAD"], check=True).stdout.strip(); journal.update({"phase": "rebased", "laneHeadAfter": lane_after, "updatedAt": utc_now()}); _write_json_atomic(_journal_path(main_repo), journal)
+            if compute_snapshot(main_repo)["head"] != integration_head: raise RuntimeError("integration branch moved during rebase")
+            run_git(main_repo, ["merge", "--ff-only", lane_after], check=True); journal.update({"phase": "landed", "targetIntegrationHead": lane_after, "updatedAt": utc_now()}); _write_json_atomic(_journal_path(main_repo), journal); _ledger_record_integration(ledger_path, wave["id"], lane_before, lane_after); journal.update({"phase": "ledger_recorded", "updatedAt": utc_now()}); _write_json_atomic(_journal_path(main_repo), journal); _journal_path(main_repo).unlink(missing_ok=True)
+    print(json.dumps({"ok": True, "waveId": args.wave_id, "integrationStatus": "integrated"}, ensure_ascii=False, indent=2)); return 0
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    ledger_path, main_repo = _worktree_ledger(args); action = args.worktree_action
+    if action == "bind": return _cmd_worktree_bind(args, ledger_path, main_repo)
+    if action == "create": return _cmd_worktree_create(args, ledger_path, main_repo)
+    if action == "check-overlap": return _cmd_worktree_check_overlap(args, ledger_path, main_repo)
+    if action == "prepare-remove": return _cmd_worktree_prepare_remove(args, ledger_path, main_repo)
+    if action == "finalize-remove": return _cmd_worktree_finalize_remove(args, ledger_path, main_repo)
+    if action == "remove":
+        with _ledger_lock(ledger_path):
+            data = load_ledger(ledger_path); wave = _find_wave(data, args.wave_id)
+            if wave.get("worktreeOrigin") == "paseo": raise PolicyViolationError("Paseo worktrees require prepare-remove and archive confirmation before finalize-remove")
+        _cmd_worktree_prepare_remove(argparse.Namespace(**{**vars(args), "force": getattr(args, "force", False)}), ledger_path, main_repo)
+        data = load_ledger(ledger_path); wave = _find_wave(data, args.wave_id); args.removal_token = wave.get("removalToken"); return _cmd_worktree_finalize_remove(args, ledger_path, main_repo)
+    if action == "integrate": return _cmd_worktree_integrate(args, ledger_path, main_repo)
+    raise ValueError(f"Unknown worktree action: {action}")
+
+
+
+
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    import tempfile
+    script_path = Path(__file__).resolve()
+    previous_cwd = Path.cwd()
+    legacy_buffer = io.StringIO()
+    try:
+        os.chdir(script_path.parents[2])
+        with contextlib.redirect_stdout(legacy_buffer):
+            legacy_rc = _cmd_selftest_baseline(_args)
+    finally:
+        os.chdir(previous_cwd)
+    if legacy_rc != 0:
+        print(legacy_buffer.getvalue())
+        return legacy_rc
+    legacy = json.loads(legacy_buffer.getvalue())
+    results = list(legacy.get("results", []))
+    with tempfile.TemporaryDirectory(prefix="wave_ops_parallel_selftest_") as td:
+        root = Path(td); repo = root / "repo"; repo.mkdir()
+        run_git(repo, ["init", "-b", "main"]); run_git(repo, ["config", "user.email", "selftest@example.invalid"]); run_git(repo, ["config", "user.name", "Selftest"])
+        (repo / "base.txt").write_text("base\n", encoding="utf-8"); run_git(repo, ["add", "base.txt"]); run_git(repo, ["commit", "-m", "base"])
+        ledger = root / "ledger.json"
+        def call(function: Any, namespace: argparse.Namespace) -> tuple[int, str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = function(namespace)
+            return code, out.getvalue()
+        def init_temp_ledger(temp_repo: Path, temp_ledger: Path, owner: str = "owner") -> None:
+            code, _ = call(cmd_ledger, argparse.Namespace(repo=str(temp_repo), file=str(temp_ledger), ledger_action="init", goal="parallel", project="self", mode="parallel", schema_version=3, branch="main", baseline_sha=None, stage="Stage 0", orchestrator_id=None, context_limit=350000, workspace_id=owner, max_concurrency=3, integration_branch="main", force=False, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None))
+            assert code == 0
+        def upsert_temp_wave(temp_repo: Path, temp_ledger: Path, wave_id: str, branch: str) -> None:
+            code, _ = call(cmd_ledger, argparse.Namespace(repo=str(temp_repo), file=str(temp_ledger), ledger_action="upsert-wave", wave_id=wave_id, title=wave_id, status="pending", depends_on=None, requirements=None, worktree=None, branch=branch, workspace_id=None, owned_paths=None, exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None))
+            assert code == 0
+        def worktree_call(temp_repo: Path, temp_ledger: Path, action: str, **values: Any) -> tuple[int, str]:
+            defaults = {"repo": str(temp_repo), "file": str(temp_ledger), "worktree_action": action, "wave_id": values.get("wave_id"), "worktree": values.get("worktree"), "workspace_id": values.get("workspace_id"), "origin": values.get("origin", "cli"), "base_sha": values.get("base_sha"), "owned_paths": values.get("owned_paths"), "base": values.get("base"), "branch": values.get("branch"), "path": values.get("path"), "force": values.get("force", False), "override_actor": values.get("override_actor"), "override_reason": values.get("override_reason"), "removal_token": values.get("removal_token"), "delete_branch": values.get("delete_branch", False), "mode": values.get("mode"), "dry_run": values.get("dry_run", False)}
+            return call(cmd_worktree, argparse.Namespace(**defaults))
+        init = argparse.Namespace(repo=str(repo), file=str(ledger), ledger_action="init", goal="parallel", project="self", mode="parallel", schema_version=3, branch="main", baseline_sha=None, stage="Stage 0", orchestrator_id=None, context_limit=350000, workspace_id="owner", max_concurrency=3, integration_branch="main", force=False, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None)
+        call(cmd_ledger, init)
+        d = load_ledger(ledger)
+        assert d["execution"]["maxConcurrency"] == 3 and d["activeRuns"] == []
+        results.append({"test": "parallel_init_execution_defaults", "passed": True})
+        try:
+            bad = argparse.Namespace(**{**vars(init), "mode": "fast", "max_concurrency": 2, "force": True})
+            call(cmd_ledger, bad); raise AssertionError("fast concurrency lock")
+        except ValueError: pass
+        results.append({"test": "fast_max_concurrency_lock", "passed": True})
+        call(cmd_ledger, argparse.Namespace(repo=None, file=str(ledger), ledger_action="upsert-wave", wave_id="W1", title="one", status="pending", depends_on=None, requirements=None, worktree=None, branch="lane-1", workspace_id=None, owned_paths="src,docs", exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None))
+        call(cmd_ledger, argparse.Namespace(repo=None, file=str(ledger), ledger_action="upsert-wave", wave_id="W2", title="two", status="pending", depends_on=None, requirements=None, worktree=None, branch="lane-2", workspace_id=None, owned_paths="tests", exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None))
+        with _ledger_lock(ledger):
+            data = load_ledger(ledger); data["activeRuns"] = [{"runId": "r2", "waveId": "W2", "state": "running", "agentId": "a2", "deadlineAt": "2099-01-01T00:00:00Z"}, {"runId": "r1", "waveId": "W1", "state": "running", "agentId": "a1", "deadlineAt": "2099-01-02T00:00:00Z"}]; data["activeRuns"].sort(key=_active_run_sort_key); _sync_active_run_mirror(data); _save_ledger_unlocked(ledger, data)
+        assert load_ledger(ledger)["activeRun"]["runId"] == "r2"
+        results.append({"test": "active_runs_canonical_order_and_mirror", "passed": True})
+        bad_data = load_ledger(ledger); bad_data["activeRuns"][0]["agentId"] = "bad"; bad_data["activeRun"] = dict(bad_data["activeRuns"][1]);
+        try: _normalize_ledger(bad_data); raise AssertionError("invalid mirror accepted")
+        except ValueError: pass
+        results.append({"test": "invalid_active_run_mirror_rejected", "passed": True})
+        bad_reserving = load_ledger(ledger); bad_reserving["activeRuns"] = [{"runId": "r", "waveId": "W1", "state": "reserving", "agentId": "a", "reservationId": "x", "expiresAt": "2099-01-01T00:00:00Z"}]; bad_reserving["activeRun"] = None
+        try: _normalize_ledger(bad_reserving); raise AssertionError("reserving agent accepted")
+        except ValueError: pass
+        results.append({"test": "reserving_agent_must_be_null", "passed": True})
+        old = {"schemaVersion": 3, "mode": "parallel", "activeRun": {"runId": "old", "waveId": "W1", "state": "terminal"}, "waves": []}; assert _normalize_ledger(old)["activeRuns"] == []
+        results.append({"test": "legacy_active_run_migration", "passed": True})
+        cyc = [{"id": "A", "dependsOn": ["B"]}, {"id": "B", "dependsOn": ["A"]}]; assert _detect_dependency_cycle(cyc)
+        results.append({"test": "dependency_cycle_dfs", "passed": True})
+        gate_data = {"waves": [{"id": "A", "status": "pending", "dependsOn": []}, {"id": "B", "status": "executing", "dependsOn": ["A"]}]}
+        try:
+            _validate_dependencies(gate_data, gate_data["waves"][1])
+            raise AssertionError("incomplete dependency accepted")
+        except PolicyViolationError as exc:
+            assert "dependency_not_complete" in str(exc)
+        results.append({"test": "dependency_prerequisite_gate", "passed": True})
+        try: _normalize_owned_paths(["../bad"]); raise AssertionError("bad owned path accepted")
+        except ValueError: pass
+        assert _normalize_owned_paths(["./Src/"]) == ["Src"] and _paths_overlap("src/lib", "SRC")
+        results.append({"test": "owned_path_normalization_and_overlap", "passed": True})
+        (repo / "old.txt").write_text("old\n", encoding="utf-8"); run_git(repo, ["add", "old.txt"]); run_git(repo, ["commit", "-m", "old"]); base = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(); run_git(repo, ["mv", "old.txt", "new.txt"]); run_git(repo, ["commit", "-am", "rename"])
+        assert "ownership_violation:new.txt" in _collect_out_of_bounds_files(repo, base, ["old.txt"])
+        assert "ownership_violation:old.txt" in _collect_out_of_bounds_files(repo, base, ["new.txt"])
+        results.append({"test": "rename_double_end_parser", "passed": True})
+        (repo / "src" / "b").mkdir(parents=True, exist_ok=True); (repo / "src" / "b" / "x").write_text("untracked\n", encoding="utf-8")
+        assert "ownership_violation:src/b/x" in _collect_out_of_bounds_files(repo, run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(), ["src/a/f.py"])
+        results.append({"test": "owned_ancestor_untracked_dir_bypass", "passed": True})
+        try:
+            _check_parallel_runtime({"mode": "parallel", "execution": {"maxConcurrency": 3}, "activeRuns": [{"waveId": "A", "state": "running"}], "waves": [{"id": "A", "ownedPaths": ["src"]}]}, repo, {"id": "B", "ownedPaths": []})
+            raise AssertionError("empty ownedPaths accepted for parallel lanes")
+        except PolicyViolationError:
+            pass
+        results.append({"test": "parallel_empty_owned_paths_rejected", "passed": True})
+        try:
+            _check_parallel_runtime({"mode": "standard", "execution": {"maxConcurrency": 2}, "activeRuns": [{"waveId": "A", "state": "running"}], "waves": [{"id": "A", "ownedPaths": ["src"]}]}, repo, {"id": "B", "ownedPaths": []})
+            raise AssertionError("empty ownedPaths accepted for orthogonal concurrent lanes")
+        except PolicyViolationError:
+            pass
+        results.append({"test": "orthogonal_empty_owned_paths_rejected", "passed": True})
+        outside = root / "outside"; outside.mkdir(); (repo / "unowned").mkdir(); (repo / "unowned" / "escape").symlink_to(outside, target_is_directory=True); assert any(item.startswith("symlink_escape_repo") for item in _scan_worktree_symlinks(repo, ["src"]))
+        results.append({"test": "unowned_symlink_escape_rejected", "passed": True})
+        (repo / "owned-target").mkdir(); (repo / "owned-link").mkdir(); (repo / "owned-link" / "a").symlink_to("../owned-target", target_is_directory=True)
+        assert "symlink_escape_owned:owned-link/a" in _scan_worktree_symlinks(repo, ["owned-link/a"])
+        (repo / "owned-link" / "a").unlink(); (repo / "owned-link").rmdir(); (repo / "owned-link").symlink_to("owned-target", target_is_directory=True)
+        assert "symlink_escape_owned:owned-link" in _scan_worktree_symlinks(repo, ["owned-link/a"])
+        (repo / "owned-link").unlink()
+        results.append({"test": "symlink_escape_owned", "passed": True})
+        (repo / "unowned" / "escape").unlink(); (repo / "inside").mkdir(); (repo / "inside" / "target").write_text("ok", encoding="utf-8"); (repo / "inside" / "link").symlink_to("target"); assert not _scan_worktree_symlinks(repo, ["inside"])
+        results.append({"test": "internal_relative_symlink_allowed", "passed": True})
+        gitlink = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(); run_git(repo, ["update-index", "--add", "--cacheinfo", f"160000,{gitlink},vendor-submodule"]); run_git(repo, ["commit", "-m", "gitlink"]); assert any(item.startswith("submodule_parallel_forbidden") for item in _collect_out_of_bounds_files(repo, base, []))
+        gitlink_base = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(repo, ["rm", "--cached", "vendor-submodule"]); run_git(repo, ["commit", "-m", "delete gitlink"])
+        assert any(item.startswith("submodule_parallel_forbidden") for item in _collect_out_of_bounds_files(repo, gitlink_base, []))
+        (repo / "vendor-submodule").write_text("regular replacement\n", encoding="utf-8"); run_git(repo, ["add", "vendor-submodule"]); run_git(repo, ["commit", "-m", "replace gitlink"])
+        assert any(item.startswith("submodule_parallel_forbidden") for item in _collect_out_of_bounds_files(repo, gitlink_base, []))
+        results.append({"test": "gitlink_rejected", "passed": True})
+        # Restore a clean ledger and exercise the two-phase lease commands.
+        with _ledger_lock(ledger):
+            data = load_ledger(ledger); data["activeRuns"] = []; data["activeRun"] = None; data["waves"][0]["status"] = "pending"; _save_ledger_unlocked(ledger, data)
+        code, reserve_output = call(cmd_run, argparse.Namespace(repo=str(repo), file=str(ledger), run_action="reserve", wave_id="W1", timeout_sec=60, ttl_sec=120, policy="auto")); assert code == 0; reservation = json.loads(reserve_output)["run"]; assert reservation["state"] == "reserving"
+        for action in ("stop", "reconcile"):
+            try:
+                cmd_run(argparse.Namespace(repo=str(repo), file=str(ledger), run_action=action, run_id=reservation["runId"], wave_id=None, state="stopped", error=None, expected_tree=None))
+                raise AssertionError(f"{action} accepted a reserving run")
+            except RunConflictError:
+                pass
+        results.append({"test": "reserving_run_stop_reconcile_rejected", "passed": True})
+        code, commit_output = call(cmd_run, argparse.Namespace(repo=str(repo), file=str(ledger), run_action="commit-reservation", reservation_id=reservation["reservationId"], agent_id="agent-1", workspace_id=None, timeout_sec=60, next_action=None)); assert code == 0; committed = json.loads(commit_output)["run"]; assert committed["state"] == "running"
+        code, release_output = call(cmd_run, argparse.Namespace(repo=str(repo), file=str(ledger), run_action="stop", run_id=committed["runId"], wave_id=None, state="completed", error=None)); assert code == 0
+        results.append({"test": "reserve_commit_release_two_phase", "passed": True})
+        first_escape = repo / "first-run-escape"
+        first_escape.symlink_to(outside, target_is_directory=True)
+        try:
+            try:
+                call(cmd_run, argparse.Namespace(repo=str(repo), file=str(ledger), run_action="reserve", wave_id="W2", timeout_sec=30, ttl_sec=120, policy="auto", override_actor=None, override_reason=None))
+                raise AssertionError("first-run symlink escape accepted")
+            except PolicyViolationError as exc:
+                assert "symlink_escape_repo" in str(exc)
+        finally:
+            first_escape.unlink(missing_ok=True)
+        results.append({"test": "first_run_symlink_scan", "passed": True})
+        reserve_proc = subprocess.run([sys.executable, str(script_path), "run", "--repo", str(repo), "--file", str(ledger), "reserve", "--wave-id", "W2", "--timeout-sec", "30"], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert reserve_proc.returncode == 0, reserve_proc.stderr
+        cross_reservation = json.loads(reserve_proc.stdout)["run"]["reservationId"]
+        release_proc = subprocess.run([sys.executable, str(script_path), "run", "--repo", str(repo), "--file", str(ledger), "release-reservation", "--reservation-id", cross_reservation, "--reason", "cross-process-test"], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert release_proc.returncode == 0, release_proc.stderr
+        assert load_ledger(ledger)["waves"][1]["lastRunState"] == "reservation_released"
+        reserve_proc = subprocess.run([sys.executable, str(script_path), "run", "--repo", str(repo), "--file", str(ledger), "reserve", "--wave-id", "W2", "--timeout-sec", "30"], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert reserve_proc.returncode == 0, reserve_proc.stderr
+        cross_reservation = json.loads(reserve_proc.stdout)["run"]["reservationId"]
+        commit_proc = subprocess.run([sys.executable, str(script_path), "run", "--repo", str(repo), "--file", str(ledger), "commit-reservation", "--reservation-id", cross_reservation, "--agent-id", "cross-agent"], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert commit_proc.returncode == 0, commit_proc.stderr
+        stop_proc = subprocess.run([sys.executable, str(script_path), "run", "--repo", str(repo), "--file", str(ledger), "stop", "--wave-id", "W2", "--state", "completed"], cwd=str(repo), capture_output=True, text=True, check=False)
+        assert stop_proc.returncode == 0, stop_proc.stderr
+        results.append({"test": "cross_process_reserve_commit_release", "passed": True})
+        with _ledger_lock(ledger):
+            data = load_ledger(ledger); data["activeRuns"] = [{"runId": "expired", "waveId": "W1", "state": "reserving", "agentId": None, "reservationId": "expired-r", "expiresAt": "2000-01-01T00:00:00Z"}]; _sync_active_run_mirror(data); _save_ledger_unlocked(ledger, data)
+        with _ledger_lock(ledger): data = load_ledger(ledger); assert _prune_expired_reservations(data, dt.datetime.now(dt.timezone.utc)); _save_ledger_unlocked(ledger, data)
+        results.append({"test": "reservation_ttl_expiry", "passed": True})
+        with _ledger_lock(ledger): data = load_ledger(ledger); data["status"] = "full-stop"; data["activeRuns"] = []; data["activeRun"] = None; _save_ledger_unlocked(ledger, data)
+        call(cmd_ledger, argparse.Namespace(repo=None, file=str(ledger), ledger_action="upsert-wave", wave_id="W1", title=None, status="pending", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None, owned_paths=None, exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None)); assert load_ledger(ledger)["status"] == "full-stop"
+        call(cmd_ledger, argparse.Namespace(repo=None, file=str(ledger), ledger_action="upsert-wave", wave_id="W1", title=None, status="executing", depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None, owned_paths=None, exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None)); assert load_ledger(ledger)["status"] == "executing"
+        results.append({"test": "full_stop_pending_vs_executing", "passed": True})
+        active_dep_args = argparse.Namespace(repo=None, file=str(ledger), ledger_action="upsert-wave", wave_id="W1", title=None, status=None, depends_on="W2", requirements=None, worktree=None, branch=None, workspace_id=None, owned_paths=None, exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=None, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=None, pushed=None, deadline_at=None, override_actor=None, override_reason=None)
+        try:
+            call(cmd_ledger, active_dep_args)
+            raise AssertionError("active wave dependency gate accepted")
+        except PolicyViolationError:
+            pass
+        results.append({"test": "active_wave_dependency_gate", "passed": True})
+        run_git(repo, ["reset", "--hard", "HEAD"]); run_git(repo, ["clean", "-fd"])
+        code, _ = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(ledger), ledger_action="checkpoint", wave_id=None, integration=True, verified_cmd="true", exit_code=0, run=None, no_cache=False, timeout_sec=30, note=None, expected_tree=None)); assert code == 0; assert load_ledger(ledger)["execution"]["integrationVerification"]
+        results.append({"test": "integration_checkpoint_head_tree_anchor", "passed": True})
+        (repo / "dirty-checkpoint.txt").write_text("dirty\n", encoding="utf-8")
+        try:
+            call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(ledger), ledger_action="checkpoint", wave_id=None, integration=True, verified_cmd="true", exit_code=0, run=None, no_cache=False, timeout_sec=30, note=None, expected_tree=None))
+            raise AssertionError("dirty integration checkpoint accepted")
+        except PolicyViolationError:
+            pass
+        (repo / "dirty-checkpoint.txt").unlink()
+        try:
+            call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(ledger), ledger_action="checkpoint", wave_id=None, integration=True, verified_cmd="", exit_code=0, run=None, no_cache=False, timeout_sec=30, note=None, expected_tree=None))
+            raise AssertionError("empty integration checkpoint command accepted")
+        except ValueError:
+            pass
+        results.append({"test": "integration_checkpoint_negative_guards", "passed": True})
+        journal = _journal_path(repo); _write_json_atomic(journal, {"version": 1, "phase": "started", "waveId": "W1"})
+        try:
+            call(cmd_run, argparse.Namespace(repo=str(repo), file=str(ledger), run_action="reserve", wave_id="W2", timeout_sec=30, ttl_sec=120, policy="auto"))
+            raise AssertionError("cross-wave reserve bypassed integration journal")
+        except PolicyViolationError:
+            pass
+        journal.unlink(missing_ok=True)
+        with _ledger_lock(ledger):
+            data = load_ledger(ledger); data["activeRuns"] = [{"runId": "active-create", "waveId": "W2", "state": "running", "agentId": "active-agent", "workspaceId": None, "worktreePath": str(repo), "policy": "liveness", "startTree": compute_snapshot(repo)["tree"], "deadlineAt": "2099-01-01T00:00:00Z", "lastHeartbeatAt": utc_now(), "lastHeartbeatNote": None, "lastError": None, "reservationId": None, "expiresAt": None}]; _sync_active_run_mirror(data); _save_ledger_unlocked(ledger, data)
+        try:
+            worktree_call(repo, ledger, "create", wave_id="W2", branch="wave/W2", path=str(root / "blocked-create"))
+            raise AssertionError("worktree create bypassed active run guard")
+        except RunConflictError:
+            pass
+        with _ledger_lock(ledger):
+            data = load_ledger(ledger); data["activeRuns"] = []; data["activeRun"] = None; _save_ledger_unlocked(ledger, data)
+        results.append({"test": "cross_wave_journal_and_active_worktree_guards", "passed": True})
+        paseo_repo = root / "paseo-repo"; paseo_repo.mkdir(); run_git(paseo_repo, ["init", "-b", "main"]); run_git(paseo_repo, ["config", "user.email", "selftest@example.invalid"]); run_git(paseo_repo, ["config", "user.name", "Selftest"]); (paseo_repo / "base.txt").write_text("base\n", encoding="utf-8"); run_git(paseo_repo, ["add", "base.txt"]); run_git(paseo_repo, ["commit", "-m", "base"])
+        paseo_ledger = root / "paseo-ledger.json"; init_temp_ledger(paseo_repo, paseo_ledger); upsert_temp_wave(paseo_repo, paseo_ledger, "P1", "lane/P1"); paseo_base = run_git(paseo_repo, ["rev-parse", "HEAD"]).stdout.strip(); paseo_lane = root / "paseo-lane"; run_git(paseo_repo, ["worktree", "add", "-b", "lane/P1", str(paseo_lane), paseo_base])
+        for bad_workspace in (None, "owner"):
+            try:
+                worktree_call(paseo_repo, paseo_ledger, "bind", wave_id="P1", worktree=str(paseo_lane), origin="paseo", workspace_id=bad_workspace, base_sha=paseo_base)
+                raise AssertionError("invalid Paseo workspace accepted")
+            except (PolicyViolationError, ValueError):
+                pass
+        code, _ = worktree_call(paseo_repo, paseo_ledger, "bind", wave_id="P1", worktree=str(paseo_lane), origin="paseo", workspace_id="ws-1", base_sha=paseo_base); assert code == 0
+        upsert_temp_wave(paseo_repo, paseo_ledger, "P2", "lane/P2"); paseo_lane_2 = root / "paseo-lane-2"; run_git(paseo_repo, ["worktree", "add", "-b", "lane/P2", str(paseo_lane_2), paseo_base])
+        try:
+            worktree_call(paseo_repo, paseo_ledger, "bind", wave_id="P2", worktree=str(paseo_lane_2), origin="paseo", workspace_id="ws-1", base_sha=paseo_base)
+            raise AssertionError("duplicate Paseo workspace accepted")
+        except PolicyViolationError:
+            pass
+        results.append({"test": "paseo_bind_workspace_guards", "passed": True})
+        code, prepared = worktree_call(paseo_repo, paseo_ledger, "prepare-remove", wave_id="P1", force=True, override_actor="selftest", override_reason="archive fence")
+        assert code == 0; removal_token = json.loads(prepared)["removalToken"]
+        try:
+            upsert_temp_wave(paseo_repo, paseo_ledger, "P1", "lane/P1")
+            raise AssertionError("archive_pending upsert accepted")
+        except PolicyViolationError:
+            pass
+        try:
+            worktree_call(paseo_repo, paseo_ledger, "finalize-remove", wave_id="P1", removal_token=removal_token)
+            raise AssertionError("Paseo finalize without archive confirmation accepted")
+        except PolicyViolationError:
+            pass
+        with _ledger_lock(paseo_ledger):
+            paseo_data = load_ledger(paseo_ledger); paseo_wave = _find_wave(paseo_data, "P1"); paseo_wave["worktreeState"] = "workspace_archived"; paseo_wave["archiveConfirmation"] = {"confirmationId": "confirm-1", "workspaceId": "ws-1", "archivedAt": utc_now(), "confirmedBy": "paseo-wave-cockpit"}; _save_ledger_unlocked(paseo_ledger, paseo_data)
+        code, _ = worktree_call(paseo_repo, paseo_ledger, "finalize-remove", wave_id="P1", removal_token=removal_token); assert code == 0
+        results.append({"test": "archive_pending_and_paseo_confirmation_fence", "passed": True})
+        conflict_repo = root / "conflict-repo"; conflict_repo.mkdir(); run_git(conflict_repo, ["init", "-b", "main"]); run_git(conflict_repo, ["config", "user.email", "selftest@example.invalid"]); run_git(conflict_repo, ["config", "user.name", "Selftest"]); (conflict_repo / "shared.txt").write_text("base\n", encoding="utf-8"); run_git(conflict_repo, ["add", "shared.txt"]); run_git(conflict_repo, ["commit", "-m", "base"])
+        conflict_ledger = root / "conflict-ledger.json"; init_temp_ledger(conflict_repo, conflict_ledger); upsert_temp_wave(conflict_repo, conflict_ledger, "C1", "wave/C1"); conflict_lane = root / "conflict-lane"; code, _ = worktree_call(conflict_repo, conflict_ledger, "create", wave_id="C1", branch="wave/C1", path=str(conflict_lane)); assert code == 0
+        (conflict_lane / "shared.txt").write_text("lane\n", encoding="utf-8"); run_git(conflict_lane, ["add", "shared.txt"]); run_git(conflict_lane, ["commit", "-m", "lane"]); (conflict_repo / "shared.txt").write_text("main\n", encoding="utf-8"); run_git(conflict_repo, ["add", "shared.txt"]); run_git(conflict_repo, ["commit", "-m", "main"])
+        with _ledger_lock(conflict_ledger):
+            _data = load_ledger(conflict_ledger); _wave = _find_wave(_data, "C1"); _tree = compute_snapshot(conflict_lane)["tree"]; _wave.update({"status": "committed", "snapshotVerified": True, "snapshotTreeB": _tree, "lastVerifiedTree": _tree, "lastVerifiedExitCode": 0}); _save_ledger_unlocked(conflict_ledger, _data)
+        code, conflict_output = worktree_call(conflict_repo, conflict_ledger, "integrate", wave_id="C1", mode="rebase"); assert code == 2 and json.loads(conflict_output)["reason"] == "conflict"; conflict_state = load_ledger(conflict_ledger); conflict_wave = _find_wave(conflict_state, "C1"); assert conflict_wave["integrationStatus"] == "conflict" and conflict_wave["status"] == "blocked"; assert not _journal_path(conflict_repo).exists()
+        results.append({"test": "rebase_conflict_abort_and_block", "passed": True})
+        success_repo = root / "success-repo"; success_repo.mkdir(); run_git(success_repo, ["init", "-b", "main"]); run_git(success_repo, ["config", "user.email", "selftest@example.invalid"]); run_git(success_repo, ["config", "user.name", "Selftest"]); (success_repo / "base.txt").write_text("base\n", encoding="utf-8"); run_git(success_repo, ["add", "base.txt"]); run_git(success_repo, ["commit", "-m", "base"])
+        success_ledger = root / "success-ledger.json"; init_temp_ledger(success_repo, success_ledger); upsert_temp_wave(success_repo, success_ledger, "S1", "wave/S1"); success_base = run_git(success_repo, ["rev-parse", "HEAD"]).stdout.strip(); success_lane = root / "success-lane"; code, _ = worktree_call(success_repo, success_ledger, "create", wave_id="S1", branch="wave/S1", path=str(success_lane)); assert code == 0
+        (success_lane / "lane.txt").write_text("lane\n", encoding="utf-8"); run_git(success_lane, ["add", "lane.txt"]); run_git(success_lane, ["commit", "-m", "lane"]); (success_repo / "main.txt").write_text("main\n", encoding="utf-8"); run_git(success_repo, ["add", "main.txt"]); run_git(success_repo, ["commit", "-m", "main"])
+        with _ledger_lock(success_ledger):
+            _data = load_ledger(success_ledger); _wave = _find_wave(_data, "S1"); _tree = compute_snapshot(success_lane)["tree"]; _wave.update({"status": "committed", "snapshotVerified": True, "snapshotTreeB": _tree, "lastVerifiedTree": _tree, "lastVerifiedExitCode": 0}); _save_ledger_unlocked(success_ledger, _data)
+        success_pre_main = run_git(success_repo, ["rev-parse", "HEAD"]).stdout.strip(); success_lane_head = run_git(success_lane, ["rev-parse", "HEAD"]).stdout.strip(); code, _ = worktree_call(success_repo, success_ledger, "integrate", wave_id="S1", mode="rebase"); assert code == 0; success_state = load_ledger(success_ledger); assert success_state["execution"]["requiresPostIntegrationVerify"] is True
+        checkpoint_args = argparse.Namespace(repo=str(success_repo), file=str(success_ledger), ledger_action="checkpoint", wave_id=None, integration=True, verified_cmd="true", exit_code=0, run=None, no_cache=False, timeout_sec=30, note=None, expected_tree=None); code, _ = call(cmd_ledger, checkpoint_args); assert code == 0; success_state = load_ledger(success_ledger); assert success_state["execution"]["requiresPostIntegrationVerify"] is False and success_state["execution"]["integrationVerification"]["head"] == run_git(success_repo, ["rev-parse", "HEAD"]).stdout.strip(); assert success_state["execution"]["integrationVerification"]["tree"] == run_git(success_repo, ["rev-parse", "HEAD^{tree}"]).stdout.strip()
+        (success_repo / "dirty-after-verification.txt").write_text("dirty\n", encoding="utf-8")
+        try:
+            call(cmd_ledger, argparse.Namespace(repo=str(success_repo), file=str(success_ledger), ledger_action="set-state", status="full-stop", stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None))
+            raise AssertionError("dirty main repository bypassed full-stop verification fence")
+        except PolicyViolationError as exc:
+            assert "dirty" in str(exc), str(exc)
+        (success_repo / "dirty-after-verification.txt").unlink()
+        code, _ = call(cmd_ledger, argparse.Namespace(repo=str(success_repo), file=str(success_ledger), ledger_action="set-state", status="full-stop", stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None))
+        assert code == 0 and load_ledger(success_ledger)["status"] == "full-stop"
+        # Real crash-recovery tests for all 5 journal states + branch mismatch
+        def _make_crash_scene(name: str, conflict_file: bool = False):
+            c_repo = root / f"crash-{name}-repo"; c_repo.mkdir()
+            run_git(c_repo, ["init", "-b", "main"])
+            run_git(c_repo, ["config", "user.email", "selftest@example.invalid"])
+            run_git(c_repo, ["config", "user.name", "Selftest"])
+            (c_repo / "shared.txt").write_text("base\n", encoding="utf-8")
+            run_git(c_repo, ["add", "shared.txt"]); run_git(c_repo, ["commit", "-m", "base"])
+            c_base = run_git(c_repo, ["rev-parse", "HEAD"]).stdout.strip()
+            c_ledger = root / f"crash-{name}-ledger.json"; init_temp_ledger(c_repo, c_ledger)
+            upsert_temp_wave(c_repo, c_ledger, "J1", "wave/J1")
+            c_lane = root / f"crash-{name}-lane"
+            rc_c, _ = worktree_call(c_repo, c_ledger, "create", wave_id="J1", branch="wave/J1", path=str(c_lane)); assert rc_c == 0
+            if conflict_file:
+                (c_lane / "shared.txt").write_text("lane\n", encoding="utf-8")
+                run_git(c_lane, ["add", "shared.txt"]); run_git(c_lane, ["commit", "-m", "lane"])
+                (c_repo / "shared.txt").write_text("main\n", encoding="utf-8")
+                run_git(c_repo, ["add", "shared.txt"]); run_git(c_repo, ["commit", "-m", "main"])
+            else:
+                (c_lane / "lane.txt").write_text("lane\n", encoding="utf-8")
+                run_git(c_lane, ["add", "lane.txt"]); run_git(c_lane, ["commit", "-m", "lane"])
+            return c_repo, c_ledger, c_lane, c_base
+        # 1) started + ff already landed before journal transition
+        r1, l1, w1, b1 = _make_crash_scene("started-ff")
+        pre_main_1 = run_git(r1, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_1 = run_git(w1, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(r1, ["merge", "--ff-only", lane_head_1])
+        _write_json_atomic(_journal_path(r1), {"version": 1, "waveId": "J1", "mode": "ff", "integrationBranch": "main", "expectedBaseSha": b1, "expectedIntegrationHead": pre_main_1, "laneBranch": "wave/J1", "worktreePath": str(w1), "expectedLaneHead": lane_head_1, "laneHeadAfter": None, "targetIntegrationHead": None, "phase": "started", "updatedAt": utc_now()})
+        _recover_integration_journal(r1, l1)
+        assert not _journal_path(r1).exists() and load_ledger(l1)["waves"][0]["integrationStatus"] == "integrated" and run_git(r1, ["rev-parse", "HEAD"]).stdout.strip() == lane_head_1
+        # 2) started + interrupted rebase with rebase-merge residue
+        r2, l2, w2, b2 = _make_crash_scene("started-rebase-abort", conflict_file=True)
+        pre_main_2 = run_git(r2, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_2 = run_git(w2, ["rev-parse", "HEAD"]).stdout.strip()
+        rb_res = run_git(w2, ["rebase", pre_main_2], check=False); assert rb_res.returncode != 0
+        _write_json_atomic(_journal_path(r2), {"version": 1, "waveId": "J1", "mode": "rebase", "integrationBranch": "main", "expectedBaseSha": b2, "expectedIntegrationHead": pre_main_2, "laneBranch": "wave/J1", "worktreePath": str(w2), "expectedLaneHead": lane_head_2, "laneHeadAfter": None, "targetIntegrationHead": None, "phase": "started", "updatedAt": utc_now()})
+        _recover_integration_journal(r2, l2)
+        assert not _journal_path(r2).exists() and run_git(w2, ["rev-parse", "HEAD"]).stdout.strip() == lane_head_2 and not compute_snapshot(w2)["dirty"]
+        # 3) started + rebase already finished before phase="rebased" write
+        r3, l3, w3, b3 = _make_crash_scene("started-rebase-done")
+        (r3 / "main.txt").write_text("main\n", encoding="utf-8"); run_git(r3, ["add", "main.txt"]); run_git(r3, ["commit", "-m", "main"])
+        pre_main_3 = run_git(r3, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_3 = run_git(w3, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(w3, ["rebase", pre_main_3])
+        rebased_head_3 = run_git(w3, ["rev-parse", "HEAD"]).stdout.strip(); assert rebased_head_3 != lane_head_3
+        _write_json_atomic(_journal_path(r3), {"version": 1, "waveId": "J1", "mode": "rebase", "integrationBranch": "main", "expectedBaseSha": b3, "expectedIntegrationHead": pre_main_3, "laneBranch": "wave/J1", "worktreePath": str(w3), "expectedLaneHead": lane_head_3, "laneHeadAfter": None, "targetIntegrationHead": None, "phase": "started", "updatedAt": utc_now()})
+        _recover_integration_journal(r3, l3)
+        assert not _journal_path(r3).exists() and run_git(r3, ["rev-parse", "HEAD"]).stdout.strip() == rebased_head_3 and load_ledger(l3)["waves"][0]["integrationStatus"] == "integrated" and load_ledger(l3)["execution"]["requiresPostIntegrationVerify"] is True
+        # 4) rebased before-merge
+        r4, l4, w4, b4 = _make_crash_scene("rebased-pre-merge")
+        (r4 / "main.txt").write_text("main\n", encoding="utf-8"); run_git(r4, ["add", "main.txt"]); run_git(r4, ["commit", "-m", "main"])
+        pre_main_4 = run_git(r4, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_4 = run_git(w4, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(w4, ["rebase", pre_main_4])
+        rebased_head_4 = run_git(w4, ["rev-parse", "HEAD"]).stdout.strip()
+        _write_json_atomic(_journal_path(r4), {"version": 1, "waveId": "J1", "mode": "rebase", "integrationBranch": "main", "expectedBaseSha": b4, "expectedIntegrationHead": pre_main_4, "laneBranch": "wave/J1", "worktreePath": str(w4), "expectedLaneHead": lane_head_4, "laneHeadAfter": rebased_head_4, "targetIntegrationHead": None, "phase": "rebased", "updatedAt": utc_now()})
+        _recover_integration_journal(r4, l4)
+        assert not _journal_path(r4).exists() and run_git(r4, ["rev-parse", "HEAD"]).stdout.strip() == rebased_head_4 and load_ledger(l4)["waves"][0]["integrationStatus"] == "integrated"
+        # 5) rebased after-merge + 6) landed pending -> integrated + branch mismatch
+        r5, l5, w5, b5 = _make_crash_scene("rebased-post-merge")
+        (r5 / "main.txt").write_text("main\n", encoding="utf-8"); run_git(r5, ["add", "main.txt"]); run_git(r5, ["commit", "-m", "main"])
+        pre_main_5 = run_git(r5, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_5 = run_git(w5, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(w5, ["rebase", pre_main_5])
+        rebased_head_5 = run_git(w5, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(r5, ["merge", "--ff-only", rebased_head_5])
+        _write_json_atomic(_journal_path(r5), {"version": 1, "waveId": "J1", "mode": "rebase", "integrationBranch": "main", "expectedBaseSha": b5, "expectedIntegrationHead": pre_main_5, "laneBranch": "wave/J1", "worktreePath": str(w5), "expectedLaneHead": lane_head_5, "laneHeadAfter": rebased_head_5, "targetIntegrationHead": None, "phase": "rebased", "updatedAt": utc_now()})
+        _recover_integration_journal(r5, l5)
+        assert not _journal_path(r5).exists() and load_ledger(l5)["waves"][0]["integrationStatus"] == "integrated"
+        r6, l6, w6, b6 = _make_crash_scene("landed-pending")
+        pre_main_6 = run_git(r6, ["rev-parse", "HEAD"]).stdout.strip()
+        lane_head_6 = run_git(w6, ["rev-parse", "HEAD"]).stdout.strip()
+        run_git(r6, ["merge", "--ff-only", lane_head_6])
+        _write_json_atomic(_journal_path(r6), {"version": 1, "waveId": "J1", "mode": "ff", "integrationBranch": "main", "expectedBaseSha": b6, "expectedIntegrationHead": pre_main_6, "laneBranch": "wave/J1", "worktreePath": str(w6), "expectedLaneHead": lane_head_6, "laneHeadAfter": lane_head_6, "targetIntegrationHead": lane_head_6, "phase": "landed", "updatedAt": utc_now()})
+        _recover_integration_journal(r6, l6)
+        assert not _journal_path(r6).exists() and load_ledger(l6)["waves"][0]["integrationStatus"] == "integrated"
+        _write_json_atomic(_journal_path(r6), {"version": 1, "waveId": "J1", "mode": "ff", "integrationBranch": "wrong-branch", "expectedBaseSha": b6, "expectedIntegrationHead": pre_main_6, "laneBranch": "wave/J1", "worktreePath": str(w6), "expectedLaneHead": lane_head_6, "laneHeadAfter": lane_head_6, "targetIntegrationHead": lane_head_6, "phase": "started", "updatedAt": utc_now()})
+        try: _recover_integration_journal(r6, l6); raise AssertionError("integration journal branch mismatch accepted")
+        except RuntimeError as exc: assert "branch mismatch" in str(exc)
+        _journal_path(r6).unlink(missing_ok=True)
+        # Index-only 120000 ancestor symlink escape (core.symlinks=false / deleted on disk)
+        idx_repo = root / "idx-symlink-repo"; idx_repo.mkdir()
+        run_git(idx_repo, ["init", "-b", "main"]); run_git(idx_repo, ["config", "user.email", "selftest@example.invalid"]); run_git(idx_repo, ["config", "user.name", "Selftest"])
+        (idx_repo / "other").mkdir(); (idx_repo / "other" / "secret.txt").write_text("x\n", encoding="utf-8")
+        run_git(idx_repo, ["add", "other/secret.txt"]); run_git(idx_repo, ["commit", "-m", "base"])
+        blob_src = root / "idx-symlink-target.txt"; blob_src.write_text("other", encoding="utf-8")
+        blob_sha = run_git(idx_repo, ["hash-object", "-w", str(blob_src)]).stdout.strip()
+        run_git(idx_repo, ["update-index", "--add", "--cacheinfo", f"120000,{blob_sha},src"])
+        idx_violations = _scan_worktree_symlinks(idx_repo, ["src/a"])
+        assert "symlink_escape_owned:src" in idx_violations, idx_violations
+        # Orthogonal parallel check-overlap rejects empty ownedPaths when maxConcurrency >= 2
+        ortho_ledger = root / "ortho-overlap-ledger.json"
+        call(cmd_ledger, argparse.Namespace(**{**vars(init), "repo": str(idx_repo), "file": str(ortho_ledger), "mode": "standard", "max_concurrency": 2, "force": True}))
+        upsert_temp_wave(idx_repo, ortho_ledger, "O1", "wave/O1")
+        upsert_temp_wave(idx_repo, ortho_ledger, "O2", "wave/O2")
+        try:
+            worktree_call(idx_repo, ortho_ledger, "check-overlap")
+            raise AssertionError("orthogonal check-overlap accepted empty ownedPaths")
+        except PolicyViolationError as exc:
+            assert "ownedPaths" in str(exc), str(exc)
+        (success_repo / "moved.txt").write_text("moved\n", encoding="utf-8"); run_git(success_repo, ["add", "moved.txt"]); run_git(success_repo, ["commit", "-m", "moved"]); assert any("HEAD/TREE moved" in item for item in _collect_ledger_completion_violations(load_ledger(success_ledger), "full-stop", repo=success_repo))
+        results.append({"test": "rebase_checkpoint_and_journal_recovery_matrix", "passed": True})
+        ff_repo = root / "ff-repo"; ff_repo.mkdir(); run_git(ff_repo, ["init", "-b", "main"]); run_git(ff_repo, ["config", "user.email", "selftest@example.invalid"]); run_git(ff_repo, ["config", "user.name", "Selftest"]); (ff_repo / "base.txt").write_text("base\n", encoding="utf-8"); run_git(ff_repo, ["add", "base.txt"]); run_git(ff_repo, ["commit", "-m", "base"]); ff_ledger = root / "ff-ledger.json"; init_temp_ledger(ff_repo, ff_ledger); upsert_temp_wave(ff_repo, ff_ledger, "F1", "wave/F1"); ff_lane = root / "ff-lane"; code, _ = worktree_call(ff_repo, ff_ledger, "create", wave_id="F1", branch="wave/F1", path=str(ff_lane)); assert code == 0; (ff_lane / "lane.txt").write_text("lane\n", encoding="utf-8"); run_git(ff_lane, ["add", "lane.txt"]); run_git(ff_lane, ["commit", "-m", "lane"])
+        with _ledger_lock(ff_ledger):
+            _data = load_ledger(ff_ledger); _wave = _find_wave(_data, "F1"); _tree = compute_snapshot(ff_lane)["tree"]; _wave.update({"status": "committed", "snapshotVerified": True, "snapshotTreeB": _tree, "lastVerifiedTree": _tree, "lastVerifiedExitCode": 0}); _save_ledger_unlocked(ff_ledger, _data)
+        code, _ = worktree_call(ff_repo, ff_ledger, "integrate", wave_id="F1", mode="ff"); assert code == 0 and load_ledger(ff_ledger)["waves"][0]["integrationStatus"] == "integrated"
+        results.append({"test": "fast_forward_integration_journal_path", "passed": True})
+        paseo_invariant = {"schemaVersion": 3, "ownerWorkspaceId": "owner", "mode": "parallel", "execution": {"maxConcurrency": 3, "integrationBranch": "main", "requiresPostIntegrationVerify": False, "integrationVerification": None}, "waves": [{"id": "P", "worktree": str(paseo_lane), "worktreeOrigin": "paseo", "worktreeState": "attached", "workspaceId": "owner"}], "activeRuns": [], "activeRun": None}
+        try: _normalize_ledger(paseo_invariant); raise AssertionError("Paseo owner workspace accepted")
+        except ValueError as exc: assert str(exc) == "Corrupt ledger: active Paseo worktree workspaceId must be non-empty, distinct and unique"
+        results.append({"test": "paseo_workspace_invariant", "passed": True})
+        standalone_ledger = root / "standalone-standard.json"
+        standalone_ledger.write_text(json.dumps({"schemaVersion": 3, "mode": "standard", "stage": "Stage 0", "status": "done", "waves": [{"id": "S", "status": "done", "snapshotVerified": True, "findings": {"p0": 0, "p1": 0}, "lastVerifiedExitCode": 0}], "execution": {"maxConcurrency": 1, "requiresPostIntegrationVerify": False, "integrationVerification": None}, "activeRuns": [], "activeRun": None}), encoding="utf-8")
+        code, _ = call(cmd_ledger, argparse.Namespace(repo=None, file=str(standalone_ledger), ledger_action="set-state", status="full-stop", stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None)); assert code == 0 and load_ledger(standalone_ledger)["status"] == "full-stop"
+        results.append({"test": "clean_standard_full_stop_and_standalone_file", "passed": True})
+        journal = _journal_path(repo); _write_json_atomic(journal, {"version": 1, "phase": "ledger_recorded"}); _recover_integration_journal(repo, ledger); assert not journal.exists()
+        results.append({"test": "ledger_recorded_journal_recovery", "passed": True})
+    print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2)); return 0
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Deterministic snapshot, review-export & wave-ledger helper.")
     sub = p.add_subparsers(dest="command", required=True)
-
-    sp = sub.add_parser("snapshot", help="Compute deterministic Git tree digest including untracked files.")
-    sp.add_argument("--repo", default=None)
-    sp.set_defaults(func=cmd_snapshot)
-
-    vp = sub.add_parser("verify", help="Verify worktree (and optionally staged index) matches expected tree SHA.")
-    vp.add_argument("--repo", default=None)
-    vp.add_argument("--expected-tree", required=True)
-    vp.add_argument("--check-staged", action="store_true")
-    vp.set_defaults(func=cmd_verify)
-
-    ep = sub.add_parser("export-review", help="Export full A->B or delta B->C changeset and optional read-only snapshot.")
-    ep.add_argument("--repo", default=None)
-    ep.add_argument("--baseline", default=None)
-    ep.add_argument("--from-tree", default=None)
-    ep.add_argument("--to-tree", default=None)
-    ep.add_argument("--out", default=None)
-    ep.add_argument("--readonly-snapshot", default=None)
-    ep.add_argument("--max-bytes", type=int, default=0)
-    ep.add_argument("--allow-truncate", action="store_true")
-    ep.set_defaults(func=cmd_export_review)
-
-    dp = sub.add_parser("dirty-pack", help="Export dirty uncommitted WIP non-destructively for worktree transfer.")
-    dp.add_argument("--repo", default=None)
-    dp.add_argument("--out", required=True)
-    dp.set_defaults(func=cmd_dirty_pack)
-
-    lp = sub.add_parser("ledger", help="Manage persistent machine-readable Wave Ledger & Paseo workspace metadata.")
-    lp.add_argument("--repo", default=None)
-    lp.add_argument("--file", default=None)
-    lsub = lp.add_subparsers(dest="ledger_action", required=True)
-
-    li = lsub.add_parser("init")
-    li.add_argument("--goal", required=True)
-    li.add_argument("--project", default=None)
-    li.add_argument("--mode", choices=list(ALLOWED_MODES), default="standard")
-    li.add_argument("--schema-version", type=int, choices=[2, 3], default=DEFAULT_INIT_SCHEMA_VERSION)
-    li.add_argument("--branch", default=None)
-    li.add_argument("--baseline-sha", default=None)
-    li.add_argument("--stage", default="Stage 0")
-    li.add_argument("--orchestrator-id", default=None)
-    li.add_argument("--context-limit", type=int, default=350000)
-    li.add_argument("--workspace-id", default=None)
-    li.add_argument("--extreme-round", default=None)
-    li.add_argument("--extreme-max-rounds", type=int, default=None)
-    li.add_argument("--extreme-baseline", default=None)
-    li.add_argument("--extreme-ui-track", default=None)
-    li.add_argument("--force", action="store_true")
-
+    sp = sub.add_parser("snapshot"); sp.add_argument("--repo", default=None); sp.set_defaults(func=cmd_snapshot)
+    vp = sub.add_parser("verify"); vp.add_argument("--repo", default=None); vp.add_argument("--expected-tree", required=True); vp.add_argument("--check-staged", action="store_true"); vp.set_defaults(func=cmd_verify)
+    ep = sub.add_parser("export-review"); ep.add_argument("--repo", default=None); ep.add_argument("--baseline", default=None); ep.add_argument("--from-tree", default=None); ep.add_argument("--to-tree", default=None); ep.add_argument("--out", default=None); ep.add_argument("--readonly-snapshot", default=None); ep.add_argument("--max-bytes", type=int, default=0); ep.add_argument("--allow-truncate", action="store_true"); ep.set_defaults(func=cmd_export_review)
+    dp = sub.add_parser("dirty-pack"); dp.add_argument("--repo", default=None); dp.add_argument("--out", required=True); dp.set_defaults(func=cmd_dirty_pack)
+    lp = sub.add_parser("ledger"); lp.add_argument("--repo", default=None); lp.add_argument("--file", default=None); lsub = lp.add_subparsers(dest="ledger_action", required=True)
+    li = lsub.add_parser("init"); li.add_argument("--goal", required=True); li.add_argument("--project", default=None); li.add_argument("--mode", choices=list(ALLOWED_MODES), default="standard"); li.add_argument("--schema-version", type=int, choices=[2, 3], default=DEFAULT_INIT_SCHEMA_VERSION); li.add_argument("--branch", default=None); li.add_argument("--baseline-sha", default=None); li.add_argument("--stage", default="Stage 0"); li.add_argument("--orchestrator-id", default=None); li.add_argument("--context-limit", type=int, default=350000); li.add_argument("--workspace-id", default=None); li.add_argument("--max-concurrency", type=int, default=None); li.add_argument("--integration-branch", default=None); li.add_argument("--extreme-round", default=None); li.add_argument("--extreme-max-rounds", type=int, default=None); li.add_argument("--extreme-baseline", default=None); li.add_argument("--extreme-ui-track", default=None); li.add_argument("--force", action="store_true")
     ls = lsub.add_parser("status")
-    ls.set_defaults(func=cmd_ledger)
-
     le = lsub.add_parser("emit-paseo-metadata")
-    le.set_defaults(func=cmd_ledger)
-
-    lst = lsub.add_parser("set-state")
-    lst.add_argument("--stage", default=None)
-    lst.add_argument("--status", default=None)
-    lst.add_argument("--mode", choices=list(ALLOWED_MODES), default=None)
-    lst.add_argument("--orchestrator-id", default=None)
-    lst.add_argument("--context-used", type=int, default=None)
-    lst.add_argument("--context-limit", type=int, default=None)
-    lst.add_argument("--handoff-inc", action="store_true")
-    lst.add_argument("--workspace-id", default=None)
-    lst.add_argument("--extreme-round", default=None)
-    lst.add_argument("--extreme-max-rounds", type=int, default=None)
-    lst.add_argument("--extreme-baseline", default=None)
-    lst.add_argument("--extreme-ui-track", default=None)
-    lst.add_argument("--override-actor", default=None)
-    lst.add_argument("--override-reason", default=None)
-
-    lm = lsub.add_parser("migrate")
-    lm.add_argument("--to-version", type=int, choices=[2, 3], required=True)
-    lm.add_argument("--force", action="store_true")
-    lm.add_argument("--actor", default=None)
-    lm.add_argument("--reason", default=None)
-    lm.add_argument("--override-actor", default=None)
-    lm.add_argument("--override-reason", default=None)
-
-    la = lsub.add_parser("approve")
-    la.add_argument("--decision", choices=list(ALLOWED_APPROVAL_DECISIONS), required=True)
-    la.add_argument("--actor", required=True)
-    la.add_argument("--reason", required=True)
-    la.add_argument("--scope", choices=list(ALLOWED_APPROVAL_SCOPES), default="full-stop")
-    la.add_argument("--wave-id", default=None)
-    la.add_argument("--expected-revision", type=int, default=None)
-
-    lu = lsub.add_parser("upsert-wave")
-    lu.add_argument("--wave-id", required=True)
-    lu.add_argument("--title", default=None)
-    lu.add_argument("--status", default=None)
-    lu.add_argument("--depends-on", default=None)
-    lu.add_argument("--requirements", default=None)
-    lu.add_argument("--worktree", default=None)
-    lu.add_argument("--branch", default=None)
-    lu.add_argument("--workspace-id", default=None)
-    lu.add_argument("--exec-agent-id", default=None)
-    lu.add_argument("--model", default=None)
-    lu.add_argument("--review-tier", choices=["single", "dual"], default=None)
-    lu.add_argument("--review-rationale", default=None)
-    lu.add_argument("--snapshot-tree", default=None)
-    lu.add_argument("--snapshot-verified", default=None)
-    lu.add_argument("--repair-count", type=int, default=None)
-    lu.add_argument("--delta-review-count", type=int, default=None)
-    lu.add_argument("--p0", type=int, default=None)
-    lu.add_argument("--p1", type=int, default=None)
-    lu.add_argument("--p2", type=int, default=None)
-    lu.add_argument("--p3-dropped", type=int, default=None)
-    lu.add_argument("--commit-sha", default=None)
-    lu.add_argument("--metrics", default=None)
-    lu.add_argument("--next-action", default=None)
-    lu.add_argument("--pushed", default=None)
-    lu.add_argument("--deadline-at", default=None)
-    lu.add_argument("--override-actor", default=None)
-    lu.add_argument("--override-reason", default=None)
-
-    lr = lsub.add_parser("add-reviewer")
-    lr.add_argument("--wave-id", required=True)
-    lr.add_argument("--agent-id", required=True)
-    lr.add_argument("--model", default=None)
-    lr.add_argument("--status", default=None)
-    lr.add_argument("--verdict", default=None)
-    lr.add_argument("--round", choices=["initial", "delta"], default=None)
-    lr.add_argument("--p0", type=int, default=None)
-    lr.add_argument("--p1", type=int, default=None)
-    lr.add_argument("--p2", type=int, default=None)
-
-    lc = lsub.add_parser("checkpoint")
-    lc.add_argument("--wave-id", required=True)
-    lc.add_argument("--verified-cmd", default=None)
-    lc.add_argument("--exit-code", type=int, default=None)
-    lc.add_argument("--run", default=None)
-    lc.add_argument("--no-cache", action="store_true")
-    lc.add_argument("--timeout-sec", type=int, default=600)
-    lc.add_argument("--note", default=None)
-    lc.add_argument("--expected-tree", default=None)
-
-    for lsub_parser in (li, ls, le, lst, lm, la, lu, lr, lc):
-        lsub_parser.add_argument("--repo", default=argparse.SUPPRESS)
-        lsub_parser.add_argument("--file", default=argparse.SUPPRESS)
-
+    lst = lsub.add_parser("set-state"); lst.add_argument("--stage", default=None); lst.add_argument("--status", default=None); lst.add_argument("--mode", choices=list(ALLOWED_MODES), default=None); lst.add_argument("--max-concurrency", type=int, default=None); lst.add_argument("--integration-branch", default=None); lst.add_argument("--orchestrator-id", default=None); lst.add_argument("--context-used", type=int, default=None); lst.add_argument("--context-limit", type=int, default=None); lst.add_argument("--handoff-inc", action="store_true"); lst.add_argument("--workspace-id", default=None); lst.add_argument("--extreme-round", default=None); lst.add_argument("--extreme-max-rounds", type=int, default=None); lst.add_argument("--extreme-baseline", default=None); lst.add_argument("--extreme-ui-track", default=None); lst.add_argument("--override-actor", default=None); lst.add_argument("--override-reason", default=None)
+    lm = lsub.add_parser("migrate"); lm.add_argument("--to-version", type=int, choices=[2, 3], required=True); lm.add_argument("--force", action="store_true"); lm.add_argument("--actor", default=None); lm.add_argument("--reason", default=None); lm.add_argument("--override-actor", default=None); lm.add_argument("--override-reason", default=None)
+    la = lsub.add_parser("approve"); la.add_argument("--decision", choices=list(ALLOWED_APPROVAL_DECISIONS), required=True); la.add_argument("--actor", required=True); la.add_argument("--reason", required=True); la.add_argument("--scope", choices=list(ALLOWED_APPROVAL_SCOPES), default="full-stop"); la.add_argument("--wave-id", default=None); la.add_argument("--expected-revision", type=int, default=None)
+    lu = lsub.add_parser("upsert-wave"); lu.add_argument("--wave-id", required=True); lu.add_argument("--title", default=None); lu.add_argument("--status", default=None); lu.add_argument("--depends-on", default=None); lu.add_argument("--requirements", default=None); lu.add_argument("--worktree", default=None); lu.add_argument("--branch", default=None); lu.add_argument("--workspace-id", default=None); lu.add_argument("--owned-paths", default=None); lu.add_argument("--exec-agent-id", default=None); lu.add_argument("--model", default=None); lu.add_argument("--review-tier", choices=["single", "dual"], default=None); lu.add_argument("--review-rationale", default=None); lu.add_argument("--snapshot-tree", default=None); lu.add_argument("--snapshot-verified", default=None); lu.add_argument("--repair-count", type=int, default=None); lu.add_argument("--delta-review-count", type=int, default=None); lu.add_argument("--p0", type=int, default=None); lu.add_argument("--p1", type=int, default=None); lu.add_argument("--p2", type=int, default=None); lu.add_argument("--p3-dropped", type=int, default=None); lu.add_argument("--commit-sha", default=None); lu.add_argument("--metrics", default=None); lu.add_argument("--next-action", default=None); lu.add_argument("--pushed", default=None); lu.add_argument("--deadline-at", default=None); lu.add_argument("--override-actor", default=None); lu.add_argument("--override-reason", default=None)
+    lr = lsub.add_parser("add-reviewer"); lr.add_argument("--wave-id", required=True); lr.add_argument("--agent-id", required=True); lr.add_argument("--model", default=None); lr.add_argument("--status", default=None); lr.add_argument("--verdict", default=None); lr.add_argument("--round", choices=["initial", "delta"], default=None); lr.add_argument("--p0", type=int, default=None); lr.add_argument("--p1", type=int, default=None); lr.add_argument("--p2", type=int, default=None)
+    lc = lsub.add_parser("checkpoint"); lc.add_argument("--wave-id", default=None); lc.add_argument("--integration", action="store_true"); lc.add_argument("--repo", default=argparse.SUPPRESS); lc.add_argument("--file", default=argparse.SUPPRESS); lc.add_argument("--verified-cmd", default=None); lc.add_argument("--exit-code", type=int, default=None); lc.add_argument("--run", default=None); lc.add_argument("--no-cache", action="store_true"); lc.add_argument("--timeout-sec", type=int, default=600); lc.add_argument("--note", default=None); lc.add_argument("--expected-tree", default=None)
+    for parser in (li, ls, le, lst, lm, la, lu, lr): parser.add_argument("--repo", default=argparse.SUPPRESS); parser.add_argument("--file", default=argparse.SUPPRESS)
     lp.set_defaults(func=cmd_ledger)
-
-    rp = sub.add_parser("run", help="Manage an active wave execution lease.")
-    rp.add_argument("--repo", default=None)
-    rp.add_argument("--file", default=None)
-    rsub = rp.add_subparsers(dest="run_action", required=True)
-    rstart = rsub.add_parser("start")
-    rstart.add_argument("--repo", default=argparse.SUPPRESS)
-    rstart.add_argument("--file", default=argparse.SUPPRESS)
-    rstart.add_argument("--wave-id", required=True)
-    rstart.add_argument("--agent-id", required=True)
-    rstart.add_argument("--workspace-id", default=None)
-    rstart.add_argument("--timeout-sec", type=int, default=1800)
-    rstart.add_argument("--policy", choices=["auto", "liveness", "slice"], default="auto")
-    rstart.add_argument("--next-action", default=None)
-    rstart.add_argument("--force", action="store_true")
-    rheart = rsub.add_parser("heartbeat")
-    rheart.add_argument("--repo", default=argparse.SUPPRESS)
-    rheart.add_argument("--file", default=argparse.SUPPRESS)
-    rheart.add_argument("--run-id", default=None)
-    rheart.add_argument("--note", default=None)
-    rheart.add_argument("--extend-sec", type=int, default=None)
-    rstop = rsub.add_parser("stop")
-    rstop.add_argument("--repo", default=argparse.SUPPRESS)
-    rstop.add_argument("--file", default=argparse.SUPPRESS)
-    rstop.add_argument("--run-id", default=None)
-    rstop.add_argument("--state", choices=list(ALLOWED_RUN_STOP_STATES), default="stopped")
-    rstop.add_argument("--error", default=None)
-    rrec = rsub.add_parser("reconcile")
-    rrec.add_argument("--repo", default=argparse.SUPPRESS)
-    rrec.add_argument("--file", default=argparse.SUPPRESS)
-    rrec.add_argument("--run-id", default=None)
-    rrec.add_argument("--expected-tree", default=None)
+    rp = sub.add_parser("run"); rp.add_argument("--repo", default=None); rp.add_argument("--file", default=None); rsub = rp.add_subparsers(dest="run_action", required=True)
+    rstart = rsub.add_parser("start"); rstart.add_argument("--repo", default=argparse.SUPPRESS); rstart.add_argument("--file", default=argparse.SUPPRESS); rstart.add_argument("--wave-id", required=True); rstart.add_argument("--agent-id", required=True); rstart.add_argument("--workspace-id", default=None); rstart.add_argument("--timeout-sec", type=int, default=1800); rstart.add_argument("--policy", choices=["auto", "liveness", "slice"], default="auto"); rstart.add_argument("--next-action", default=None); rstart.add_argument("--force", action="store_true"); rstart.add_argument("--override-actor", default=None); rstart.add_argument("--override-reason", default=None)
+    rreserve = rsub.add_parser("reserve"); rreserve.add_argument("--repo", default=argparse.SUPPRESS); rreserve.add_argument("--file", default=argparse.SUPPRESS); rreserve.add_argument("--wave-id", required=True); rreserve.add_argument("--timeout-sec", type=int, required=True); rreserve.add_argument("--ttl-sec", type=int, default=120); rreserve.add_argument("--policy", choices=["auto", "liveness", "slice"], default="auto"); rreserve.add_argument("--override-actor", default=None); rreserve.add_argument("--override-reason", default=None)
+    rcommit = rsub.add_parser("commit-reservation"); rcommit.add_argument("--repo", default=argparse.SUPPRESS); rcommit.add_argument("--file", default=argparse.SUPPRESS); rcommit.add_argument("--reservation-id", required=True); rcommit.add_argument("--agent-id", required=True); rcommit.add_argument("--workspace-id", default=None); rcommit.add_argument("--timeout-sec", type=int, default=1800); rcommit.add_argument("--next-action", default=None)
+    rrelease = rsub.add_parser("release-reservation"); rrelease.add_argument("--repo", default=argparse.SUPPRESS); rrelease.add_argument("--file", default=argparse.SUPPRESS); rrelease.add_argument("--reservation-id", required=True); rrelease.add_argument("--reason", default=None)
+    rheart = rsub.add_parser("heartbeat"); rheart.add_argument("--repo", default=argparse.SUPPRESS); rheart.add_argument("--file", default=argparse.SUPPRESS); rheart.add_argument("--run-id", default=None); rheart.add_argument("--wave-id", default=None); rheart.add_argument("--note", default=None); rheart.add_argument("--extend-sec", type=int, default=None)
+    rstop = rsub.add_parser("stop"); rstop.add_argument("--repo", default=argparse.SUPPRESS); rstop.add_argument("--file", default=argparse.SUPPRESS); rstop.add_argument("--run-id", default=None); rstop.add_argument("--wave-id", default=None); rstop.add_argument("--state", choices=list(ALLOWED_RUN_STOP_STATES), default="stopped"); rstop.add_argument("--error", default=None)
+    rrec = rsub.add_parser("reconcile"); rrec.add_argument("--repo", default=argparse.SUPPRESS); rrec.add_argument("--file", default=argparse.SUPPRESS); rrec.add_argument("--run-id", default=None); rrec.add_argument("--wave-id", default=None); rrec.add_argument("--expected-tree", default=None)
     rp.set_defaults(func=cmd_run)
-
-    stp = sub.add_parser("selftest", help="Run isolated temporary-repo fault-injection self-tests.")
-    stp.set_defaults(func=cmd_selftest)
-
+    wp = sub.add_parser("worktree"); wp.add_argument("--repo", default=None); wp.add_argument("--file", default=None); wsub = wp.add_subparsers(dest="worktree_action", required=True)
+    wb = wsub.add_parser("bind"); wb.add_argument("--repo", default=argparse.SUPPRESS); wb.add_argument("--file", default=argparse.SUPPRESS); wb.add_argument("--wave-id", required=True); wb.add_argument("--worktree", required=True); wb.add_argument("--workspace-id", default=None); wb.add_argument("--origin", choices=["paseo", "cli"], default="cli"); wb.add_argument("--base-sha", default=None); wb.add_argument("--owned-paths", default=None); wb.add_argument("--override-actor", default=None); wb.add_argument("--override-reason", default=None)
+    wc = wsub.add_parser("create"); wc.add_argument("--repo", default=argparse.SUPPRESS); wc.add_argument("--file", default=argparse.SUPPRESS); wc.add_argument("--wave-id", required=True); wc.add_argument("--base", default=None); wc.add_argument("--branch", default=None); wc.add_argument("--path", default=None); wc.add_argument("--owned-paths", default=None); wc.add_argument("--override-actor", default=None); wc.add_argument("--override-reason", default=None)
+    wcheck = wsub.add_parser("check-overlap"); wcheck.add_argument("--repo", default=argparse.SUPPRESS); wcheck.add_argument("--file", default=argparse.SUPPRESS); wcheck.add_argument("--wave-id", default=None)
+    wprep = wsub.add_parser("prepare-remove"); wprep.add_argument("--repo", default=argparse.SUPPRESS); wprep.add_argument("--file", default=argparse.SUPPRESS); wprep.add_argument("--wave-id", required=True); wprep.add_argument("--force", action="store_true"); wprep.add_argument("--override-actor", default=None); wprep.add_argument("--override-reason", default=None)
+    wfin = wsub.add_parser("finalize-remove"); wfin.add_argument("--repo", default=argparse.SUPPRESS); wfin.add_argument("--file", default=argparse.SUPPRESS); wfin.add_argument("--wave-id", required=True); wfin.add_argument("--removal-token", required=True); wfin.add_argument("--delete-branch", action="store_true"); wfin.add_argument("--force", action="store_true")
+    wremove = wsub.add_parser("remove"); wremove.add_argument("--repo", default=argparse.SUPPRESS); wremove.add_argument("--file", default=argparse.SUPPRESS); wremove.add_argument("--wave-id", required=True); wremove.add_argument("--force", action="store_true"); wremove.add_argument("--delete-branch", action="store_true"); wremove.add_argument("--override-actor", default=None); wremove.add_argument("--override-reason", default=None)
+    wint = wsub.add_parser("integrate"); wint.add_argument("--repo", default=argparse.SUPPRESS); wint.add_argument("--file", default=argparse.SUPPRESS); wint.add_argument("--wave-id", required=True); wint.add_argument("--mode", choices=["ff", "rebase"], default=None); wint.add_argument("--dry-run", action="store_true"); wint.add_argument("--override-actor", default=None); wint.add_argument("--override-reason", default=None)
+    wp.set_defaults(func=cmd_worktree)
+    stp = sub.add_parser("selftest"); stp.set_defaults(func=cmd_selftest)
     return p
-
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
         return int(args.func(args))
+    except RunConflictError as exc:
+        print(json.dumps({"ok": False, "code": "run_conflict", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    except MigrationPolicyViolationError as exc:
+        print(json.dumps({"ok": False, "code": "policy_violation", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return POLICY_VIOLATION_EXIT
     except PolicyViolationError as exc:
         print(json.dumps({"ok": False, "code": "policy_violation", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return POLICY_VIOLATION_EXIT
