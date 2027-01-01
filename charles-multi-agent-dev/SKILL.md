@@ -67,7 +67,7 @@ metadata:
 - `references/standalone-cli-fallback.md`：无插件 / 独立 CLI 环境下的 `wave_ops.py` 与 `paseo` CLI 完整命令兜底。
 - `references/domain-media-perf.md`：音视频、实时渲染、GPU 与 `.app` 量化判据（按需加载）。
 - `references/extreme-refactor-playbook.md`：极限重构模式专属手册（按需加载）。
-- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存、`upsert-wave --stage` 与 `superseded` 波次终态）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`worktree`、`run reserve`/`commit-reservation`/`release-reservation`、`selftest`（89 项）。
+- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存、`upsert-wave --stage` 与 `superseded` 波次终态）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`worktree`、`run reserve`/`commit-reservation`/`release-reservation`、`selftest`（91 项）。
 - `evals/evals.json`：模式、账本、租约、双环境工具/兜底、驾驶舱与负触发评测集。
 
 ## Output Standard

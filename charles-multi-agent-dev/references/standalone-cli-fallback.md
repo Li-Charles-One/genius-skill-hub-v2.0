@@ -88,4 +88,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 已为 89 项故障注入、差分等价与并发压测。新增并行引擎、worktree 创建与绑定、ownedPaths 重叠、symlink/rename/gitlink 安全边界、四阶段崩溃恢复 journal、两阶段预留、双围栏清理、集成验证门禁、`superseded` 波次入口阻断与终态镜像清理自测。原有快照、只读导出、缓存、checkpoint、租约策略、Schema 迁移、审批和 `evals.json` 完整性自测仍保留。通过标准是 `ok: true` 且 `89/89 passed`。
+- `selftest` 已为 91 项故障注入、差分等价与并发压测。新增并行引擎、worktree 创建与绑定、ownedPaths 重叠、symlink/rename/gitlink 安全边界、四阶段崩溃恢复 journal、两阶段预留、双围栏清理、集成验证门禁、`superseded` 波次入口阻断与终态镜像清理、`add-reviewer --only-if-open` 原子收口自测。原有快照、只读导出、缓存、checkpoint、租约策略、Schema 迁移、审批和 `evals.json` 完整性自测仍保留。通过标准是 `ok: true` 且 `91/91 passed`。

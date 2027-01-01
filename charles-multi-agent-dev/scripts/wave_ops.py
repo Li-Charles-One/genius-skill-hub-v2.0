@@ -1924,6 +1924,31 @@ def _cmd_ledger_baseline(args: argparse.Namespace) -> int:
 
             reviewers: list[dict[str, Any]] = wave.setdefault("reviewers", [])
             entry = next((r for r in reviewers if r.get("agentId") == args.agent_id), None)
+            if getattr(args, "only_if_open", False):
+                if entry is None:
+                    print(json.dumps({
+                        "ok": True,
+                        "waveId": args.wave_id,
+                        "skipped": True,
+                        "reason": "reviewer_not_found",
+                    }, ensure_ascii=False, indent=2))
+                    return 0
+                cur_status = str(entry.get("status", "")).strip().lower()
+                cur_verdict = entry.get("verdict")
+                cur_has_terminal_verdict = (
+                    isinstance(cur_verdict, str)
+                    and bool(cur_verdict.strip())
+                    and cur_verdict.strip().lower() not in {"pending", "in_progress", "running", "reviewing"}
+                )
+                if cur_status not in {"running", "reviewing"} or cur_has_terminal_verdict:
+                    print(json.dumps({
+                        "ok": True,
+                        "waveId": args.wave_id,
+                        "skipped": True,
+                        "reason": "reviewer_already_settled",
+                        "reviewer": entry,
+                    }, ensure_ascii=False, indent=2))
+                    return 0
             is_new = entry is None
             if entry is None:
                 entry = {"agentId": args.agent_id, "model": args.model, "status": "running", "verdict": None}
@@ -5990,6 +6015,29 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         bad_sup = {"schemaVersion": 3, "status": "done", "waves": [{"id": "S", "status": "superseded", "worktreeState": "attached", "worktree": str(root / "attached")}], "activeRuns": [], "execution": {"maxConcurrency": 1}}
         assert any("retains active worktree" in item for item in _collect_ledger_completion_violations(bad_sup, "full-stop"))
         results.append({"test": "superseded_completion_gate_fail_closed", "passed": True})
+        # add-reviewer --only-if-open atomic settlement guard (no TOCTOU overwrite, preserves revision on skip)
+        code, _ = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(superseded_ledger), ledger_action="add-reviewer", wave_id="S4", agent_id="rev-open-pending", model="codex/gpt-6.3-astra", status="running", verdict="pending", round="initial", p0=None, p1=None, p2=None, only_if_open=False))
+        assert code == 0
+        code, out = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(superseded_ledger), ledger_action="add-reviewer", wave_id="S4", agent_id="rev-open-pending", model=None, status="done", verdict=None, round=None, p0=None, p1=None, p2=None, only_if_open=True))
+        assert code == 0 and json.loads(out).get("skipped") is not True
+        settled_rev = next(r for r in _find_wave(load_ledger(superseded_ledger), "S4")["reviewers"] if r["agentId"] == "rev-open-pending")
+        assert settled_rev["status"] == "done" and settled_rev["verdict"] == "pending" and settled_rev["round"] == "initial"
+        results.append({"test": "add_reviewer_only_if_open_settles_pending", "passed": True})
+        rev_before_skip = load_ledger(superseded_ledger)["revision"]
+        code, out = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(superseded_ledger), ledger_action="add-reviewer", wave_id="S4", agent_id="rev-open-pending", model=None, status="failed", verdict=None, round=None, p0=None, p1=None, p2=None, only_if_open=True))
+        assert code == 0 and json.loads(out).get("skipped") is True and json.loads(out).get("reason") == "reviewer_already_settled"
+        assert load_ledger(superseded_ledger)["revision"] == rev_before_skip
+        # Also refuse overwrite when status is still running but terminal verdict was already written, and skip unknown agent.
+        with _ledger_lock(superseded_ledger):
+            s4_data = load_ledger(superseded_ledger)
+            _find_wave(s4_data, "S4")["reviewers"].append({"agentId": "rev-verdict-set", "model": "codex/gpt-6.3-astra", "status": "running", "verdict": "LGTM"})
+            _save_ledger_unlocked(superseded_ledger, s4_data)
+        rev_before_verdict_skip = load_ledger(superseded_ledger)["revision"]
+        code, out = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(superseded_ledger), ledger_action="add-reviewer", wave_id="S4", agent_id="rev-verdict-set", model=None, status="failed", verdict=None, round=None, p0=None, p1=None, p2=None, only_if_open=True))
+        assert code == 0 and json.loads(out).get("skipped") is True and load_ledger(superseded_ledger)["revision"] == rev_before_verdict_skip
+        code, out = call(cmd_ledger, argparse.Namespace(repo=str(repo), file=str(superseded_ledger), ledger_action="add-reviewer", wave_id="S4", agent_id="rev-missing", model=None, status="failed", verdict=None, round=None, p0=None, p1=None, p2=None, only_if_open=True))
+        assert code == 0 and json.loads(out).get("skipped") is True and json.loads(out).get("reason") == "reviewer_not_found"
+        results.append({"test": "add_reviewer_only_if_open_prevents_toctou_overwrite", "passed": True})
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2)); return 0
 
 def build_parser() -> argparse.ArgumentParser:
@@ -6007,7 +6055,7 @@ def build_parser() -> argparse.ArgumentParser:
     lm = lsub.add_parser("migrate"); lm.add_argument("--to-version", type=int, choices=[2, 3], required=True); lm.add_argument("--force", action="store_true"); lm.add_argument("--actor", default=None); lm.add_argument("--reason", default=None); lm.add_argument("--override-actor", default=None); lm.add_argument("--override-reason", default=None)
     la = lsub.add_parser("approve"); la.add_argument("--decision", choices=list(ALLOWED_APPROVAL_DECISIONS), required=True); la.add_argument("--actor", required=True); la.add_argument("--reason", required=True); la.add_argument("--scope", choices=list(ALLOWED_APPROVAL_SCOPES), default="full-stop"); la.add_argument("--wave-id", default=None); la.add_argument("--expected-revision", type=int, default=None)
     lu = lsub.add_parser("upsert-wave"); lu.add_argument("--wave-id", required=True); lu.add_argument("--title", default=None); lu.add_argument("--stage", default=None); lu.add_argument("--status", default=None); lu.add_argument("--depends-on", default=None); lu.add_argument("--requirements", default=None); lu.add_argument("--worktree", default=None); lu.add_argument("--branch", default=None); lu.add_argument("--workspace-id", default=None); lu.add_argument("--owned-paths", default=None); lu.add_argument("--exec-agent-id", default=None); lu.add_argument("--model", default=None); lu.add_argument("--review-tier", choices=["single", "dual"], default=None); lu.add_argument("--review-rationale", default=None); lu.add_argument("--snapshot-tree", default=None); lu.add_argument("--snapshot-verified", default=None); lu.add_argument("--repair-count", type=int, default=None); lu.add_argument("--delta-review-count", type=int, default=None); lu.add_argument("--p0", type=int, default=None); lu.add_argument("--p1", type=int, default=None); lu.add_argument("--p2", type=int, default=None); lu.add_argument("--p3-dropped", type=int, default=None); lu.add_argument("--commit-sha", default=None); lu.add_argument("--metrics", default=None); lu.add_argument("--next-action", default=None); lu.add_argument("--pushed", default=None); lu.add_argument("--deadline-at", default=None); lu.add_argument("--override-actor", default=None); lu.add_argument("--override-reason", default=None)
-    lr = lsub.add_parser("add-reviewer"); lr.add_argument("--wave-id", required=True); lr.add_argument("--agent-id", required=True); lr.add_argument("--model", default=None); lr.add_argument("--status", default=None); lr.add_argument("--verdict", default=None); lr.add_argument("--round", choices=["initial", "delta"], default=None); lr.add_argument("--p0", type=int, default=None); lr.add_argument("--p1", type=int, default=None); lr.add_argument("--p2", type=int, default=None)
+    lr = lsub.add_parser("add-reviewer"); lr.add_argument("--wave-id", required=True); lr.add_argument("--agent-id", required=True); lr.add_argument("--model", default=None); lr.add_argument("--status", default=None); lr.add_argument("--verdict", default=None); lr.add_argument("--round", choices=["initial", "delta"], default=None); lr.add_argument("--p0", type=int, default=None); lr.add_argument("--p1", type=int, default=None); lr.add_argument("--p2", type=int, default=None); lr.add_argument("--only-if-open", action="store_true")
     lc = lsub.add_parser("checkpoint"); lc.add_argument("--wave-id", default=None); lc.add_argument("--integration", action="store_true"); lc.add_argument("--repo", default=argparse.SUPPRESS); lc.add_argument("--file", default=argparse.SUPPRESS); lc.add_argument("--verified-cmd", default=None); lc.add_argument("--exit-code", type=int, default=None); lc.add_argument("--run", default=None); lc.add_argument("--no-cache", action="store_true"); lc.add_argument("--timeout-sec", type=int, default=600); lc.add_argument("--note", default=None); lc.add_argument("--expected-tree", default=None)
     for parser in (li, ls, le, lst, lm, la, lu, lr): parser.add_argument("--repo", default=argparse.SUPPRESS); parser.add_argument("--file", default=argparse.SUPPRESS)
     lp.set_defaults(func=cmd_ledger)
