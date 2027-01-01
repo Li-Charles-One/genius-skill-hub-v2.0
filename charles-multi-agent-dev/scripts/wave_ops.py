@@ -4007,6 +4007,7 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         stress_raw = json.loads(stress_ledger.read_text(encoding="utf-8"))
         assert stress_raw["revision"] == stress_before + 16
         assert len(stress_raw["waves"]) == 16
+        assert build_parser().parse_args(["ledger", "init", "--goal", "g"]).context_limit == 350000
         results.append({"test": "stress_16_concurrent_ledger_writers", "passed": True, "writes": 16})
 
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2))
@@ -4057,7 +4058,7 @@ def build_parser() -> argparse.ArgumentParser:
     li.add_argument("--baseline-sha", default=None)
     li.add_argument("--stage", default="Stage 0")
     li.add_argument("--orchestrator-id", default=None)
-    li.add_argument("--context-limit", type=int, default=300000)
+    li.add_argument("--context-limit", type=int, default=350000)
     li.add_argument("--workspace-id", default=None)
     li.add_argument("--extreme-round", default=None)
     li.add_argument("--extreme-max-rounds", type=int, default=None)
