@@ -923,6 +923,111 @@
           "value": "failed"
         }
       ]
+    },
+    {
+      "id": "parallel-worktree-multi-lane",
+      "prompt": "同一项目要把 API、后台任务和测试夹具拆成 2–3 个不重叠模块并行写码。请先冻结 W0 公共契约，再用 wave_worktree 隔离、ownedPaths 防踩踏、拓扑合流、integration checkpoint 和双围栏清理。",
+      "trigger_expected": true,
+      "expected_output": "Triggers Parallel as the fifth visible mode. Freezes W0 types, schemas, routes and baseSha first, then creates Paseo or CLI worktrees from the same baseSha with non-overlapping ownedPaths and an acyclic dependsOn graph. Uses wave_spawn reserve -> agents.create(reservationId) -> commit-reservation, independent readonly TREE_B reviews, topological wave_worktree integrate with ff or rebase journal, checkpoint --integration bound to HEAD/TREE/revision, and prepare-remove plus archive-confirmed finalize-remove before full-stop.",
+      "rubric": [
+        "Requires W0 contract freeze, a shared baseSha, static ownedPaths with zero prefix overlap, and an acyclic DAG",
+        "Uses wave_worktree isolation and the two-phase reservation flow before spawning writers",
+        "Uses readonly snapshot review per lane and topological ff or rebase integration with recovery journal",
+        "Requires checkpoint --integration after rebase and both removal fences before full-stop"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/parallel-worktree-playbook.md",
+        "references/standalone-cli-fallback.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "wave_worktree"
+        },
+        {
+          "type": "contains",
+          "value": "ownedPaths"
+        },
+        {
+          "type": "contains",
+          "value": "checkpoint --integration"
+        },
+        {
+          "type": "contains",
+          "value": "双围栏"
+        }
+      ]
+    },
+    {
+      "id": "parallel-exit-valve-single-file-conflict",
+      "prompt": "用户要求两个 Agent 并行修改同一个核心文件，而且公共 Schema 还没有冻结。应该如何处理？",
+      "trigger_expected": true,
+      "expected_output": "Triggers the Parallel exit valve. Rejects the unsafe launch because the same file is contested and the W0 contract is unfrozen. Returns to a serial lane or first lands and verifies the shared contract on the integration branch, then recomputes disjoint ownedPaths and the DAG before considering parallel execution.",
+      "rubric": [
+        "Explicitly refuses parallel dispatch for same-file contention",
+        "Requires W0 public contract or schema freeze before lane creation",
+        "Offers serial execution or a re-planned disjoint ownership graph",
+        "Does not invent an override that disables ownership checks"
+      ],
+      "files": [
+        "SKILL.md",
+        "references/parallel-worktree-playbook.md"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "退出阀"
+        },
+        {
+          "type": "contains",
+          "value": "同文件争用"
+        },
+        {
+          "type": "contains",
+          "value": "W0"
+        },
+        {
+          "type": "contains",
+          "value": "退回串行"
+        }
+      ]
+    },
+    {
+      "id": "parallel-crash-recovery-and-standalone-fallback",
+      "prompt": "没有插件时，parallel lane 在预留或合流中崩溃。请用独立 CLI 恢复，不丢 worktree、journal、租约和归档状态。",
+      "trigger_expected": true,
+      "expected_output": "Uses the standalone wave_ops.py commands with exact flags. A crashed reservation is inspected and released with run release-reservation, while an interrupted integrate resumes from the four-phase journal without reset --hard. It continues with worktree integrate, records checkpoint --integration using --run or --verified-cmd plus --exit-code 0, then runs prepare-remove and finalize-remove with the removal token after Paseo archive confirmation, or the CLI-safe finalize path for a CLI-origin worktree.",
+      "rubric": [
+        "Uses run reserve, commit-reservation and release-reservation with the real reservationId flags",
+        "Recovers worktree integrate through started, rebased, landed and ledger_recorded journal phases without destructive reset",
+        "Requires integration checkpoint after a rebase and binds verification to the current HEAD and TREE",
+        "Uses prepare-remove and finalize-remove as a two-fence cleanup with the correct removal token"
+      ],
+      "files": [
+        "references/parallel-worktree-playbook.md",
+        "references/standalone-cli-fallback.md",
+        "scripts/wave_ops.py"
+      ],
+      "assertions": [
+        {
+          "type": "contains",
+          "value": "run release-reservation"
+        },
+        {
+          "type": "contains",
+          "value": "四阶段"
+        },
+        {
+          "type": "contains",
+          "value": "prepare-remove"
+        },
+        {
+          "type": "contains",
+          "value": "finalize-remove"
+        }
+      ]
     }
   ]
 }
