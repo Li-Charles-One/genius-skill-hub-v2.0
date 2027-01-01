@@ -44,6 +44,7 @@ ALLOWED_STAGE_STATUSES = (
     "blocked",
     "full-stop",
 )
+ALLOWED_WAVE_STATUSES = ALLOWED_STAGE_STATUSES + ("superseded",)
 ALLOWED_RUN_POLICIES = ("auto", "liveness", "slice")
 ALLOWED_RUN_STOP_STATES = ("stopped", "completed", "failed", "timed_out", "slice_reached")
 ALLOWED_REVIEWER_STATUSES = (
@@ -759,6 +760,12 @@ def _collect_ledger_completion_violations(data: dict[str, Any], target_status: s
             continue
         wave_id = str(wave.get("id") or "unknown")
         wave_status = str(wave.get("status") or "pending")
+        if wave_status == "superseded":
+            if _active_runs_for_wave(data, wave_id):
+                violations.append(f"superseded wave '{wave_id}' retains active run")
+            if wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
+                violations.append(f"superseded wave '{wave_id}' retains active worktree")
+            continue
         findings = wave.get("findings") if isinstance(wave.get("findings"), dict) else {}
         p0 = int(findings.get("p0", 0) or 0)
         p1 = int(findings.get("p1", 0) or 0)
@@ -786,15 +793,19 @@ def _collect_ledger_completion_violations(data: dict[str, Any], target_status: s
             violations.append(
                 f"cannot mark ledger as '{target_status}' while wave '{wave_id}' snapshotTreeB differs from lastVerifiedTree"
             )
+    waves = [wave for wave in data.get("waves", []) if isinstance(wave, dict)]
+    if waves and all(str(wave.get("status") or "pending") == "superseded" for wave in waves):
+        violations.append(f"cannot mark ledger as '{target_status}' when all waves are superseded")
     if target_status == "full-stop":
         if data.get("activeRuns"):
             violations.append("cannot mark full-stop while activeRuns is non-empty")
-        if any(isinstance(wave, dict) and wave.get("integrationStatus") in {"pending", "conflict"} for wave in data.get("waves", [])):
+        if any(isinstance(wave, dict) and wave.get("status") != "superseded" and wave.get("integrationStatus") in {"pending", "conflict"} for wave in data.get("waves", [])):
             violations.append("cannot mark full-stop while a wave integration is pending or conflicted")
         execution = data.get("execution") if isinstance(data.get("execution"), dict) else {}
         verification = execution.get("integrationVerification")
         requires_verification = bool(execution.get("requiresPostIntegrationVerify")) or any(
             isinstance(wave, dict)
+            and wave.get("status") != "superseded"
             and wave.get("integratedCommitSha")
             and wave.get("laneCommitSha")
             and wave.get("integratedCommitSha") != wave.get("laneCommitSha")
@@ -826,6 +837,12 @@ def _collect_migration_v3_violations(data: dict[str, Any]) -> list[str]:
             continue
         wave_id = str(wave.get("id") or "unknown")
         wave_status = str(wave.get("status") or "pending")
+        if wave_status == "superseded":
+            if _active_runs_for_wave(data, wave_id):
+                violations.append(f"superseded wave '{wave_id}' retains active run")
+            if wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
+                violations.append(f"superseded wave '{wave_id}' retains active worktree")
+            continue
         findings = wave.get("findings") if isinstance(wave.get("findings"), dict) else {}
         violations.extend(
             _collect_wave_policy_violations(
@@ -1258,12 +1275,15 @@ def _reduce_ledger_status(data: dict[str, Any]) -> None:
     """Reduce wave statuses to one deterministic ledger status in priority order."""
     if data.get("status") == "full-stop":
         return
-    statuses = {
+    all_statuses = {
         str(wave.get("status", "pending")).lower()
         for wave in data.get("waves", [])
         if isinstance(wave, dict)
     }
+    statuses = all_statuses - {"superseded"}
     if not statuses:
+        if all_statuses and all_statuses <= {"superseded"}:
+            data["status"] = "pending"
         return
     if statuses & {"blocked", "failed", "error", "timed_out"}:
         data["status"] = "blocked"
@@ -1757,7 +1777,7 @@ def _cmd_ledger_baseline(args: argparse.Namespace) -> int:
             return 0
 
         if args.ledger_action == "upsert-wave":
-            allowed = set(ALLOWED_STAGE_STATUSES)
+            allowed = set(ALLOWED_WAVE_STATUSES)
             if args.status is not None and args.status not in allowed:
                 raise ValueError(
                     f"Invalid wave status: {args.status!r} (allowed: {', '.join(ALLOWED_STAGE_STATUSES)})"
@@ -3908,6 +3928,8 @@ def _validate_active_runs(data: dict[str, Any]) -> None:
 def _validate_wave_shape(data: dict[str, Any], wave: dict[str, Any]) -> None:
     if not isinstance(wave.get("id"), str) or not wave["id"].strip():
         raise ValueError("Corrupt ledger: wave.id must be non-empty")
+    if wave.get("status") not in ALLOWED_WAVE_STATUSES:
+        raise ValueError("Corrupt ledger: invalid wave.status")
     owned = _normalize_owned_paths(wave.get("ownedPaths", []))
     wave["ownedPaths"] = owned
     deps = wave.get("dependsOn", [])
@@ -4000,6 +4022,8 @@ def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
         data["health"] = _default_health()
     for key, value in _default_health().items():
         data["health"].setdefault(key, value)
+    if data.get("status") is not None and data.get("status") not in ALLOWED_STAGE_STATUSES:
+        raise ValueError("Corrupt ledger: invalid ledger.status")
     mode = data.get("mode")
     if mode in {"extreme", "parallel"} and version < 3:
         raise ValueError(f"mode '{mode}' requires schemaVersion >= 3")
@@ -4021,6 +4045,7 @@ def _normalize_ledger(data: dict[str, Any]) -> dict[str, Any]:
     for wave in data["waves"]:
         if not isinstance(wave, dict):
             raise ValueError("Corrupt ledger: waves entries must be objects")
+        wave.setdefault("status", "pending")
         wave.setdefault("dependsOn", [])
         wave.setdefault("lastVerifiedTree", None)
         wave.setdefault("lastVerifiedCmd", None)
@@ -4548,27 +4573,46 @@ def _ledger_upsert(args: argparse.Namespace, ledger_path: Path) -> int:
         journal_repo = _resolve_target_repo(getattr(args, "repo", None), getattr(args, "file", None), ledger_path, allow_fallback_path=True)
         if journal_repo is not None and _unfinished_integration_journal(journal_repo, wave_id):
             raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
-        prev_status = str((wave or {}).get("status", "pending"))
+        prev_status = str((wave or {}).get("status", "pending")).lower()
+        status = getattr(args, "status", None)
         if wave is None:
             wave = _default_wave(wave_id, data, args); data["waves"].append(wave)
-        elif wave.get("worktreeState") in {"archive_pending", "workspace_archived"}:
+        elif wave.get("worktreeState") in {"archive_pending", "workspace_archived"} and status != "superseded":
             raise PolicyViolationError("worktree_archive_pending")
         old = dict(wave)
-        status = getattr(args, "status", None)
-        if status is not None and status not in ALLOWED_STAGE_STATUSES:
+        if status is not None and status not in ALLOWED_WAVE_STATUSES:
             raise ValueError(f"Invalid wave status: {status!r}")
+        stage = getattr(args, "stage", None)
+        if stage is not None:
+            stage = stage.strip()
+            if not stage:
+                raise ValueError("stage cannot be blank")
+            data["stage"] = stage
         # Manual worktree mutation is intentionally unavailable to parser-created Schema v3 calls.
         if getattr(args, "worktree", None) is not None and int(data.get("schemaVersion", 2)) >= 3:
             raise PolicyViolationError("Schema v3 worktree paths must be established by 'worktree bind' or 'worktree create'")
-        fields = {"title": getattr(args, "title", None), "status": status, "worktree": getattr(args, "worktree", None), "branch": getattr(args, "branch", None), "workspaceId": getattr(args, "workspace_id", None), "execAgentId": getattr(args, "exec_agent_id", None), "model": getattr(args, "model", None), "reviewTier": getattr(args, "review_tier", None), "reviewRationale": getattr(args, "review_rationale", None), "snapshotTreeB": getattr(args, "snapshot_tree", None), "repairCount": getattr(args, "repair_count", None), "deltaReviewCount": getattr(args, "delta_review_count", None), "commitSha": getattr(args, "commit_sha", None), "metrics": getattr(args, "metrics", None), "nextAction": getattr(args, "next_action", None), "deadlineAt": getattr(args, "deadline_at", None)}
+        next_action_arg = getattr(args, "next_action", None)
+        normalized_next_action = None if next_action_arg is None else next_action_arg.strip() or None
+        fields = {"title": getattr(args, "title", None), "status": status, "worktree": getattr(args, "worktree", None), "branch": getattr(args, "branch", None), "workspaceId": getattr(args, "workspace_id", None), "execAgentId": getattr(args, "exec_agent_id", None), "model": getattr(args, "model", None), "reviewTier": getattr(args, "review_tier", None), "reviewRationale": getattr(args, "review_rationale", None), "snapshotTreeB": getattr(args, "snapshot_tree", None), "repairCount": getattr(args, "repair_count", None), "deltaReviewCount": getattr(args, "delta_review_count", None), "commitSha": getattr(args, "commit_sha", None), "metrics": getattr(args, "metrics", None), "nextAction": normalized_next_action if next_action_arg is not None else None, "deadlineAt": getattr(args, "deadline_at", None)}
         for key, value in fields.items():
             if value is not None: wave[key] = value
+        if next_action_arg is not None and normalized_next_action is None:
+            wave["nextAction"] = None
         deps = _parse_csv(getattr(args, "depends_on", None))
         if deps is not None: wave["dependsOn"] = deps
         reqs = _parse_csv(getattr(args, "requirements", None))
         if reqs is not None: wave["requirements"] = reqs
         owned_arg = getattr(args, "owned_paths", None)
         if owned_arg is not None: wave["ownedPaths"] = _normalize_owned_paths(owned_arg)
+        if wave.get("status") == "superseded":
+            if _active_runs_for_wave(data, wave_id):
+                raise PolicyViolationError("cannot supersede wave with active run")
+            if wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
+                raise PolicyViolationError("cannot supersede wave with active worktree")
+            if not isinstance(wave.get("nextAction"), str) or not wave.get("nextAction", "").strip():
+                raise PolicyViolationError("superseding a wave requires non-empty --next-action reason")
+            if prev_status != "superseded" and not isinstance(normalized_next_action, str):
+                raise PolicyViolationError("superseding a wave requires non-empty --next-action reason")
         _assert_static_owned_paths_unique(data, wave)
         verified = _parse_bool(getattr(args, "snapshot_verified", None))
         if verified is not None: wave["snapshotVerified"] = verified
@@ -4602,12 +4646,12 @@ def _ledger_upsert(args: argparse.Namespace, ledger_path: Path) -> int:
             wave["lastRunError"] = None
         if status in {"committed", "done"} and wave.get("worktree") and wave.get("worktreeState") == "attached":
             _raise_violations(_collect_out_of_bounds_files(Path(wave["worktree"]), wave.get("baseSha"), wave.get("ownedPaths", [])))
-        if status in {"committed", "done"}:
+        if status in {"committed", "done", "superseded"}:
             for reviewer in wave.get("reviewers", []):
                 if isinstance(reviewer, dict) and str(reviewer.get("status", "")).lower() in {"running", "reviewing"}:
                     reviewer["status"] = "done"
                     reviewer["updatedAt"] = wave["updatedAt"]
-        if status in {"executing", "running", "reviewing", "repairing", "awaiting_user", "slice_reached", "committed", "done", "full-stop"}:
+        if status in {"executing", "running", "reviewing", "repairing", "awaiting_user", "slice_reached", "committed", "done", "superseded", "full-stop"}:
             _clear_terminal_active_run(data, wave_id=wave_id)
         if status in {"committed", "done"} and getattr(args, "next_action", None) is None and prev_status not in {"committed", "done"}:
             wave["nextAction"] = None
@@ -4798,7 +4842,9 @@ def _check_parallel_runtime(data: dict[str, Any], repo: Path, candidate_wave: di
 
 def _assert_static_owned_paths_unique(data: dict[str, Any], wave: dict[str, Any]) -> None:
     for other in data.get("waves", []):
-        if other is wave or other.get("worktreeState") == "removed":
+        if other is wave or other.get("worktreeState") == "removed" or other.get("status") == "superseded":
+            continue
+        if wave.get("status") == "superseded":
             continue
         for left in wave.get("ownedPaths", []):
             for right in other.get("ownedPaths", []):
@@ -4833,6 +4879,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
         if action == "reserve":
             wave = _find_wave(data, args.wave_id)
+            if wave.get("status") == "superseded":
+                raise PolicyViolationError(f"wave '{args.wave_id}' is superseded")
             if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}:
                 raise PolicyViolationError("worktree_archive_pending")
             if wave.get("worktree") is not None and int(data.get("schemaVersion", 2)) >= 3:
@@ -4867,10 +4915,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             reservation_id = _require_non_empty(getattr(args, "reservation_id", None), "--reservation-id")
             run = next((item for item in data.get("activeRuns", []) if item.get("state") == "reserving" and item.get("reservationId") == reservation_id), None)
             if run is None: raise RunConflictError("reservation not found")
+            wave = _find_wave(data, run["waveId"])
+            if wave.get("status") == "superseded":
+                raise PolicyViolationError(f"wave '{run['waveId']}' is superseded")
             expires = _parse_iso(run.get("expiresAt"))
             if expires and now > expires:
                 _prune_expired_reservations(data, now); _save_ledger_unlocked(ledger_path, data); raise RunConflictError("reservation expired")
-            wave = _find_wave(data, run["waveId"])
             if _unfinished_integration_journal(repo, run["waveId"]):
                 raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
             if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}: raise PolicyViolationError("worktree_archive_pending")
@@ -4907,6 +4957,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         if action == "start":
             agent_id = _require_non_empty(getattr(args, "agent_id", None), "--agent-id")
             wave = _find_wave(data, args.wave_id)
+            if wave.get("status") == "superseded":
+                raise PolicyViolationError(f"wave '{args.wave_id}' is superseded")
             if wave.get("worktreeState") in {"archive_pending", "workspace_archived", "removed"}: raise PolicyViolationError("worktree_archive_pending")
             if wave.get("worktree") is not None and int(data.get("schemaVersion", 2)) >= 3:
                 if wave.get("worktreeState") != "attached":
@@ -5088,6 +5140,8 @@ def _cmd_worktree_bind(args: argparse.Namespace, ledger_path: Path, main_repo: P
             _save_ledger_unlocked(ledger_path, data)
             data = load_ledger(ledger_path)
         wave = _find_wave(data, args.wave_id)
+        if wave.get("status") == "superseded":
+            raise PolicyViolationError(f"wave '{args.wave_id}' is superseded")
         if _unfinished_integration_journal(main_repo, args.wave_id):
             raise PolicyViolationError("cannot mutate a wave while integration journal is unfinished")
         if wave.get("worktree") is not None or wave.get("worktreeState") in {"attached", "archive_pending", "workspace_archived"}:
@@ -5155,6 +5209,8 @@ def _cmd_worktree_create(args: argparse.Namespace, ledger_path: Path, main_repo:
             _save_ledger_unlocked(ledger_path, data)
             data = load_ledger(ledger_path)
             wave = _find_wave(data, args.wave_id)
+        if wave.get("status") == "superseded":
+            raise PolicyViolationError(f"wave '{args.wave_id}' is superseded")
         if _active_runs_for_wave(data, args.wave_id):
             raise RunConflictError("cannot create a worktree while the wave has an active run or reservation")
         if _unfinished_integration_journal(main_repo, args.wave_id):
@@ -5192,12 +5248,16 @@ def _cmd_worktree_create(args: argparse.Namespace, ledger_path: Path, main_repo:
 
 def _cmd_worktree_check_overlap(args: argparse.Namespace, ledger_path: Path, main_repo: Path) -> int:
     data = load_ledger(ledger_path)
-    all_selected = [wave for wave in data.get("waves", []) if wave.get("worktreeState") != "removed"]
+    all_selected = [wave for wave in data.get("waves", []) if wave.get("worktreeState") != "removed" and wave.get("status") != "superseded"]
     target_id = getattr(args, "wave_id", None)
     if target_id:
         target = _find_wave(data, target_id)
-        selected = [target]
-        compare = [wave for wave in all_selected if wave is not target]
+        if target.get("status") == "superseded" or target.get("worktreeState") == "removed":
+            selected = []
+            compare = []
+        else:
+            selected = [target]
+            compare = [wave for wave in all_selected if wave is not target]
     else:
         selected = all_selected
         compare = all_selected
@@ -5380,6 +5440,8 @@ def _cmd_worktree_integrate(args: argparse.Namespace, ledger_path: Path, main_re
         with _ledger_lock(ledger_path):
             data = load_ledger(ledger_path)
             wave = _find_wave(data, args.wave_id)
+            if wave.get("status") == "superseded":
+                raise PolicyViolationError(f"wave '{args.wave_id}' is superseded")
             if wave.get("integrationStatus") == "integrated":
                 print(json.dumps({"ok": True, "waveId": args.wave_id, "integrationStatus": "integrated", "alreadyIntegrated": True}, ensure_ascii=False, indent=2))
                 return 0
@@ -5839,6 +5901,95 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
         results.append({"test": "clean_standard_full_stop_and_standalone_file", "passed": True})
         journal = _journal_path(repo); _write_json_atomic(journal, {"version": 1, "phase": "ledger_recorded"}); _recover_integration_journal(repo, ledger); assert not journal.exists()
         results.append({"test": "ledger_recorded_journal_recovery", "passed": True})
+        superseded_ledger = root / "superseded-ledger.json"
+        sup_init = argparse.Namespace(**{**vars(init), "file": str(superseded_ledger), "mode": "standard", "max_concurrency": 1})
+        code, _ = call(cmd_ledger, sup_init); assert code == 0
+        def sup_upsert(wave_id: str, status: str | None = None, *, next_action: str | None = None, stage: str | None = None, owned_paths: str | None = None, snapshot_verified: str | None = None) -> tuple[int, str]:
+            return call(cmd_ledger, argparse.Namespace(repo=None, file=str(superseded_ledger), ledger_action="upsert-wave", wave_id=wave_id, title=wave_id, stage=stage, status=status, depends_on=None, requirements=None, worktree=None, branch=None, workspace_id=None, owned_paths=owned_paths, exec_agent_id=None, model=None, review_tier=None, review_rationale=None, snapshot_tree=None, snapshot_verified=snapshot_verified, repair_count=None, delta_review_count=None, p0=None, p1=None, p2=None, p3_dropped=None, commit_sha=None, metrics=None, next_action=next_action, pushed=None, deadline_at=None, override_actor=None, override_reason=None))
+        sup_upsert("S1", "pending", next_action="keep")
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); _find_wave(sup_data, "S1")["reviewers"] = [{"agentId": "reviewer", "status": "reviewing"}]; _save_ledger_unlocked(superseded_ledger, sup_data)
+        code, _ = sup_upsert("S1", "superseded", next_action="split into S1A/S1B"); assert code == 0
+        sup_wave = load_ledger(superseded_ledger)["waves"][0]; assert sup_wave["status"] == "superseded" and sup_wave["reviewers"][0]["status"] == "done"
+        results.append({"test": "superseded_wave_reason_and_reviewer_close", "passed": True})
+        sup_upsert("S2", "pending")
+        try: sup_upsert("S2", "superseded"); raise AssertionError("superseded wave without reason accepted")
+        except PolicyViolationError as exc: assert "requires non-empty" in str(exc)
+        results.append({"test": "superseded_reason_required", "passed": True})
+        sup_upsert("S6", "pending", next_action="legacy reason")
+        try: sup_upsert("S6", "superseded"); raise AssertionError("legacy nextAction was inherited")
+        except PolicyViolationError as exc: assert "requires non-empty" in str(exc)
+        try: sup_upsert("S1", next_action=""); raise AssertionError("empty nextAction on superseded wave accepted")
+        except PolicyViolationError as exc: assert "requires non-empty" in str(exc)
+        sup_upsert("S6", "superseded", next_action="split legacy wave")
+        results.append({"test": "superseded_next_action_recheck", "passed": True})
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); sup_data["activeRuns"] = [{"runId": "run-s2", "waveId": "S2", "state": "running", "agentId": "agent-s2", "deadlineAt": "2099-01-01T00:00:00Z"}]; _sync_active_run_mirror(sup_data); _save_ledger_unlocked(superseded_ledger, sup_data)
+        try: sup_upsert("S2", "superseded", next_action="split"); raise AssertionError("active run supersede accepted")
+        except PolicyViolationError as exc: assert str(exc) == "cannot supersede wave with active run"
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); sup_data["activeRuns"] = []; sup_data["activeRun"] = None; _find_wave(sup_data, "S2")["worktreeState"] = "attached"; _find_wave(sup_data, "S2")["worktree"] = str(root / "attached-s2"); _save_ledger_unlocked(superseded_ledger, sup_data)
+        try: sup_upsert("S2", "superseded", next_action="split"); raise AssertionError("attached worktree supersede accepted")
+        except PolicyViolationError as exc: assert str(exc) == "cannot supersede wave with active worktree"
+        results.append({"test": "superseded_active_run_and_worktree_guards", "passed": True})
+        try: call(cmd_ledger, argparse.Namespace(repo=None, file=str(superseded_ledger), ledger_action="set-state", status="superseded", stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None)); raise AssertionError("top-level superseded accepted")
+        except ValueError as exc: assert "Invalid ledger status" in str(exc)
+        results.append({"test": "top_level_superseded_rejected", "passed": True})
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); sup_data["activeRuns"] = []; sup_data["activeRun"] = None; s2 = _find_wave(sup_data, "S2"); s2.update({"status": "superseded", "worktreeState": None, "worktree": None, "nextAction": "split"}); s2["findings"] = {"p0": 99, "p1": 99}; s2["snapshotVerified"] = False; s3 = {"id": "S3", "status": "done", "dependsOn": [], "snapshotVerified": True, "findings": {"p0": 0, "p1": 0}, "lastVerifiedExitCode": 0, "worktreeState": None, "integrationStatus": None}; sup_data["waves"].append(s3); sup_data["status"] = "pending"; _save_ledger_unlocked(superseded_ledger, sup_data)
+        mixed = load_ledger(superseded_ledger); _reduce_ledger_status(mixed); assert mixed["status"] == "done"; assert not _collect_ledger_completion_violations(mixed, "full-stop")
+        with _ledger_lock(superseded_ledger): _save_ledger_unlocked(superseded_ledger, mixed)
+        code, _ = call(cmd_ledger, argparse.Namespace(repo=None, file=str(superseded_ledger), ledger_action="set-state", status="full-stop", stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None)); assert code == 0 and load_ledger(superseded_ledger)["status"] == "full-stop"
+        mixed["waves"] = [s2]; mixed["status"] = "executing"; _reduce_ledger_status(mixed); assert mixed["status"] == "pending"
+        results.append({"test": "mixed_and_all_superseded_reduction", "passed": True})
+        all_sup = load_ledger(superseded_ledger); all_sup["waves"] = [{"id": "ONLY", "status": "superseded", "nextAction": "split", "worktreeState": None, "findings": {"p0": 0, "p1": 0}}]; all_sup["activeRuns"] = []; all_sup["activeRun"] = None; all_sup["status"] = "pending"
+        with _ledger_lock(superseded_ledger): _save_ledger_unlocked(superseded_ledger, all_sup)
+        for terminal_status in ("done", "full-stop"):
+            try:
+                call(cmd_ledger, argparse.Namespace(repo=None, file=str(superseded_ledger), ledger_action="set-state", status=terminal_status, stage=None, mode=None, max_concurrency=None, integration_branch=None, orchestrator_id=None, context_used=None, context_limit=None, handoff_inc=False, workspace_id=None, extreme_round=None, extreme_max_rounds=None, extreme_baseline=None, extreme_ui_track=None, override_actor=None, override_reason=None))
+                raise AssertionError("all-superseded ledger entered completion")
+            except PolicyViolationError as exc: assert "all waves are superseded" in str(exc)
+        results.append({"test": "all_superseded_completion_rejected", "passed": True})
+        active_sup = {"schemaVersion": 3, "status": "done", "waves": [{"id": "ACTIVE", "status": "superseded", "nextAction": "split", "worktreeState": None, "findings": {"p0": 0, "p1": 0}}], "activeRuns": [{"runId": "active-run", "waveId": "ACTIVE", "state": "running", "agentId": "agent", "deadlineAt": "2099-01-01T00:00:00Z"}], "activeRun": None, "execution": {"maxConcurrency": 1}}
+        _sync_active_run_mirror(active_sup)
+        completion_violations = _collect_ledger_completion_violations(active_sup, "done"); migration_violations = _collect_migration_v3_violations(active_sup)
+        assert any("retains active run" in item for item in completion_violations) and any("retains active run" in item for item in migration_violations)
+        results.append({"test": "superseded_active_run_completion_and_migration_guards", "passed": True})
+        dep_data = {"waves": [{"id": "S", "status": "superseded", "dependsOn": []}, {"id": "N", "status": "executing", "dependsOn": ["S"]}]}
+        try: _validate_dependencies(dep_data, dep_data["waves"][1]); raise AssertionError("superseded dependency accepted")
+        except PolicyViolationError as exc: assert "dependency_not_complete" in str(exc)
+        results.append({"test": "superseded_dependency_not_complete", "passed": True})
+        released = {"waves": [{"id": "S", "status": "superseded", "ownedPaths": ["src"], "worktreeState": None}, {"id": "N", "status": "pending", "ownedPaths": ["src/sub"], "worktreeState": None}]}
+        _assert_static_owned_paths_unique(released, released["waves"][1]); overlap_ledger = root / "superseded-overlap.json"; overlap_ledger.write_text(json.dumps({"schemaVersion": 3, "mode": "standard", "status": "pending", "waves": released["waves"], "execution": {"maxConcurrency": 1, "requiresPostIntegrationVerify": False, "integrationVerification": None}, "activeRuns": [], "activeRun": None}), encoding="utf-8"); code, _ = worktree_call(ff_repo, overlap_ledger, "check-overlap"); assert code == 0
+        results.append({"test": "superseded_owned_paths_released", "passed": True})
+        def sup_run(action: str, **values: Any) -> tuple[int, str]:
+            defaults = {"repo": str(repo), "file": str(superseded_ledger), "run_action": action, "wave_id": "ONLY", "agent_id": "agent", "workspace_id": None, "timeout_sec": 60, "policy": "auto", "next_action": None, "force": False, "override_actor": None, "override_reason": None, "reservation_id": None, "ttl_sec": 120, "reason": None, "run_id": None, "note": None, "extend_sec": None, "state": "stopped", "error": None, "expected_tree": None}
+            defaults.update(values)
+            return call(cmd_run, argparse.Namespace(**defaults))
+        for worktree_action, values in (("create", {"branch": "wave/superseded-create", "path": str(root / "superseded-create"), "base": None, "owned_paths": None}), ("bind", {"worktree": str(root / "superseded-bind"), "origin": "cli", "base_sha": None, "owned_paths": None}), ("integrate", {"mode": "ff", "dry_run": False})):
+            try: worktree_call(repo, superseded_ledger, worktree_action, wave_id="ONLY", **values); raise AssertionError(f"superseded {worktree_action} accepted")
+            except PolicyViolationError as exc: assert str(exc) == "wave 'ONLY' is superseded"
+        for run_action, values in (("reserve", {"timeout_sec": 60}), ("start", {"agent_id": "agent-s1"})):
+            try: sup_run(run_action, **values); raise AssertionError(f"superseded {run_action} accepted")
+            except PolicyViolationError as exc: assert str(exc) == "wave 'ONLY' is superseded"
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); sup_data["activeRuns"] = [{"runId": "reservation-only", "waveId": "ONLY", "state": "reserving", "agentId": None, "reservationId": "reservation-only", "expiresAt": "2099-01-01T00:00:00Z"}]; _sync_active_run_mirror(sup_data); _save_ledger_unlocked(superseded_ledger, sup_data)
+        try: sup_run("commit-reservation", reservation_id="reservation-only", agent_id="agent-only"); raise AssertionError("superseded commit-reservation accepted")
+        except PolicyViolationError as exc: assert str(exc) == "wave 'ONLY' is superseded"
+        results.append({"test": "superseded_run_and_worktree_entry_guards", "passed": True})
+        with _ledger_lock(superseded_ledger):
+            sup_data = load_ledger(superseded_ledger); sup_data["activeRuns"] = []; sup_data["activeRun"] = {"runId": "failed-only", "waveId": "ONLY", "state": "failed", "agentId": "agent-only"}; _save_ledger_unlocked(superseded_ledger, sup_data)
+        code, _ = sup_upsert("ONLY", "superseded", next_action="split again"); assert code == 0 and load_ledger(superseded_ledger).get("activeRun") is None
+        results.append({"test": "superseded_clears_terminal_active_run_mirror", "passed": True})
+        code, _ = sup_upsert("S4", "pending", stage="Stage 3: W2"); assert code == 0 and load_ledger(superseded_ledger)["stage"] == "Stage 3: W2"
+        try: sup_upsert("S4", stage=" "); raise AssertionError("blank stage accepted")
+        except ValueError as exc: assert str(exc) == "stage cannot be blank"
+        results.append({"test": "upsert_wave_stage_update_and_blank_guard", "passed": True})
+        sup_upsert("S5", "pending", next_action="old"); sup_upsert("S5", "done", next_action="old", snapshot_verified="true"); code, _ = sup_upsert("S5", next_action=""); assert code == 0 and _find_wave(load_ledger(superseded_ledger), "S5")["nextAction"] is None
+        results.append({"test": "upsert_wave_next_action_clear", "passed": True})
+        bad_sup = {"schemaVersion": 3, "status": "done", "waves": [{"id": "S", "status": "superseded", "worktreeState": "attached", "worktree": str(root / "attached")}], "activeRuns": [], "execution": {"maxConcurrency": 1}}
+        assert any("retains active worktree" in item for item in _collect_ledger_completion_violations(bad_sup, "full-stop"))
+        results.append({"test": "superseded_completion_gate_fail_closed", "passed": True})
     print(json.dumps({"ok": True, "passed": len(results), "results": results}, ensure_ascii=False, indent=2)); return 0
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5855,7 +6006,7 @@ def build_parser() -> argparse.ArgumentParser:
     lst = lsub.add_parser("set-state"); lst.add_argument("--stage", default=None); lst.add_argument("--status", default=None); lst.add_argument("--mode", choices=list(ALLOWED_MODES), default=None); lst.add_argument("--max-concurrency", type=int, default=None); lst.add_argument("--integration-branch", default=None); lst.add_argument("--orchestrator-id", default=None); lst.add_argument("--context-used", type=int, default=None); lst.add_argument("--context-limit", type=int, default=None); lst.add_argument("--handoff-inc", action="store_true"); lst.add_argument("--workspace-id", default=None); lst.add_argument("--extreme-round", default=None); lst.add_argument("--extreme-max-rounds", type=int, default=None); lst.add_argument("--extreme-baseline", default=None); lst.add_argument("--extreme-ui-track", default=None); lst.add_argument("--override-actor", default=None); lst.add_argument("--override-reason", default=None)
     lm = lsub.add_parser("migrate"); lm.add_argument("--to-version", type=int, choices=[2, 3], required=True); lm.add_argument("--force", action="store_true"); lm.add_argument("--actor", default=None); lm.add_argument("--reason", default=None); lm.add_argument("--override-actor", default=None); lm.add_argument("--override-reason", default=None)
     la = lsub.add_parser("approve"); la.add_argument("--decision", choices=list(ALLOWED_APPROVAL_DECISIONS), required=True); la.add_argument("--actor", required=True); la.add_argument("--reason", required=True); la.add_argument("--scope", choices=list(ALLOWED_APPROVAL_SCOPES), default="full-stop"); la.add_argument("--wave-id", default=None); la.add_argument("--expected-revision", type=int, default=None)
-    lu = lsub.add_parser("upsert-wave"); lu.add_argument("--wave-id", required=True); lu.add_argument("--title", default=None); lu.add_argument("--status", default=None); lu.add_argument("--depends-on", default=None); lu.add_argument("--requirements", default=None); lu.add_argument("--worktree", default=None); lu.add_argument("--branch", default=None); lu.add_argument("--workspace-id", default=None); lu.add_argument("--owned-paths", default=None); lu.add_argument("--exec-agent-id", default=None); lu.add_argument("--model", default=None); lu.add_argument("--review-tier", choices=["single", "dual"], default=None); lu.add_argument("--review-rationale", default=None); lu.add_argument("--snapshot-tree", default=None); lu.add_argument("--snapshot-verified", default=None); lu.add_argument("--repair-count", type=int, default=None); lu.add_argument("--delta-review-count", type=int, default=None); lu.add_argument("--p0", type=int, default=None); lu.add_argument("--p1", type=int, default=None); lu.add_argument("--p2", type=int, default=None); lu.add_argument("--p3-dropped", type=int, default=None); lu.add_argument("--commit-sha", default=None); lu.add_argument("--metrics", default=None); lu.add_argument("--next-action", default=None); lu.add_argument("--pushed", default=None); lu.add_argument("--deadline-at", default=None); lu.add_argument("--override-actor", default=None); lu.add_argument("--override-reason", default=None)
+    lu = lsub.add_parser("upsert-wave"); lu.add_argument("--wave-id", required=True); lu.add_argument("--title", default=None); lu.add_argument("--stage", default=None); lu.add_argument("--status", default=None); lu.add_argument("--depends-on", default=None); lu.add_argument("--requirements", default=None); lu.add_argument("--worktree", default=None); lu.add_argument("--branch", default=None); lu.add_argument("--workspace-id", default=None); lu.add_argument("--owned-paths", default=None); lu.add_argument("--exec-agent-id", default=None); lu.add_argument("--model", default=None); lu.add_argument("--review-tier", choices=["single", "dual"], default=None); lu.add_argument("--review-rationale", default=None); lu.add_argument("--snapshot-tree", default=None); lu.add_argument("--snapshot-verified", default=None); lu.add_argument("--repair-count", type=int, default=None); lu.add_argument("--delta-review-count", type=int, default=None); lu.add_argument("--p0", type=int, default=None); lu.add_argument("--p1", type=int, default=None); lu.add_argument("--p2", type=int, default=None); lu.add_argument("--p3-dropped", type=int, default=None); lu.add_argument("--commit-sha", default=None); lu.add_argument("--metrics", default=None); lu.add_argument("--next-action", default=None); lu.add_argument("--pushed", default=None); lu.add_argument("--deadline-at", default=None); lu.add_argument("--override-actor", default=None); lu.add_argument("--override-reason", default=None)
     lr = lsub.add_parser("add-reviewer"); lr.add_argument("--wave-id", required=True); lr.add_argument("--agent-id", required=True); lr.add_argument("--model", default=None); lr.add_argument("--status", default=None); lr.add_argument("--verdict", default=None); lr.add_argument("--round", choices=["initial", "delta"], default=None); lr.add_argument("--p0", type=int, default=None); lr.add_argument("--p1", type=int, default=None); lr.add_argument("--p2", type=int, default=None)
     lc = lsub.add_parser("checkpoint"); lc.add_argument("--wave-id", default=None); lc.add_argument("--integration", action="store_true"); lc.add_argument("--repo", default=argparse.SUPPRESS); lc.add_argument("--file", default=argparse.SUPPRESS); lc.add_argument("--verified-cmd", default=None); lc.add_argument("--exit-code", type=int, default=None); lc.add_argument("--run", default=None); lc.add_argument("--no-cache", action="store_true"); lc.add_argument("--timeout-sec", type=int, default=600); lc.add_argument("--note", default=None); lc.add_argument("--expected-tree", default=None)
     for parser in (li, ls, le, lst, lm, la, lu, lr): parser.add_argument("--repo", default=argparse.SUPPRESS); parser.add_argument("--file", default=argparse.SUPPRESS)

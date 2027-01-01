@@ -2,7 +2,7 @@
 name: charles-multi-agent-dev
 description: "Charles 个人多 Agent 协作开发流（七维工程北极星分阶段主责 + 快速/标准/分段长任务/极限重构四模式 + 并行模式与隔离 worktree 并行开发 + 确定性快照与持久化账本/租约 + Paseo 驾驶舱原生工具与护栏 + 纯双家族跨家族盲审）。用户说「用多 Agent 开发」「按多 Agent 流程来」「拆分波次让 Codex 干」「派给 Codex CLI 执行，你来 review 和优化」「把大重构拆成波次派发」「跨工作区/跨仓库联调开发」「长时间无人值守编程」「极限重构」「性能压榨重构」「全面架构与体验重构」「按我们的多 Agent 协作经验干」，或发起大型重构、跨模块功能、性能优化和逻辑修复时使用。不要用于纯文案、错别字、简单问答、纯调研、主机或 VPN 巡检、管理 Paseo 宿主机与定时任务、单次外部第二意见或整包转交不再审收。"
 metadata:
-  version: "3.8.0"
+  version: "3.8.1"
 ---
 
 # Charles Multi-Agent Dev
@@ -28,7 +28,7 @@ metadata:
 - **编排护栏与看门狗**：`agent.permission.before` 拒绝受管无人值守子代理交互提问并引导 `BLOCKED`；`workspace.archive.before` 警告活跃租约与未推送交付；截止前对已确认完全空闲/报错的子代理提前温和收口，留 15s 静默期并守卫 `activeTurn`/`nextTurnPending`/`waitingOn`/`backgroundWork`，`error` 落 `failed`，不落 `timed_out`；活跃租约仍按 `liveness`/`slice` 规则处理。原生取消优先 `handle.cancel()`，真实失败才降级 CLI；`stop` 兼容 `done → completed`。
 - **事件同步、状态与校验**：`wave_status` 返回真实 `ledgerRevision`，账本损坏或解析失败必须显式报错；`export-review` 的 `readonlySnapshot: true` 使用唯一临时目录并设 sentinel 防误删，`checkpoint --run` 运行后重采样防树漂移并驱逐验证缓存；账本顶层状态走锁内确定性归约。接续旧任务仍按 `schemaVersion` 迁移 v3。
 - **并行账本路由**：`wave_ledger`/`wave_run_ops` 记录 `maxConcurrency`、`ownedPaths` 与 `integration` checkpoint。`checkpoint --integration` 绑定当前 HEAD、TREE 与 revision。跨仓非 Git 用 `ledgerPath`（CLI 用 `--file`）自举。
-- **无插件 / 独立 CLI 环境时**：按需读取 `references/standalone-cli-fallback.md`，用 `<skill-dir>/scripts/wave_ops.py`、`create_agent`（`--workspace-id` 必填）与 `paseo` CLI 完成同等闭环。
+- **无插件 / 独立 CLI 环境时**：按需读取 `references/standalone-cli-fallback.md`，用 `<skill-dir>/scripts/wave_ops.py`、`create_agent`（`--workspace-id` 必填）与 `paseo` CLI 完成同等闭环。波次可用 `superseded` 收口，必须提供 `--next-action` 原因，且不得有活跃租约或 worktree；`upsert-wave --stage` 在同一锁内同步顶层阶段。
 - **Parallel 工具闭环**：`wave_worktree` 提供 `create`/`bind`/`check-overlap`/`integrate`/`remove`。插件 `wave_spawn` 对 `role: "executor"` 传入 `recordInLedger: true` 与 `leaseTimeoutSec` 时，自动执行 `run reserve → agents.create(reservationId) → commit-reservation`，失败时 `release-reservation` 并停机归档。
 
 ## 七维工程北极星与分阶段主责
@@ -67,7 +67,7 @@ metadata:
 - `references/standalone-cli-fallback.md`：无插件 / 独立 CLI 环境下的 `wave_ops.py` 与 `paseo` CLI 完整命令兜底。
 - `references/domain-media-perf.md`：音视频、实时渲染、GPU 与 `.app` 量化判据（按需加载）。
 - `references/extreme-refactor-playbook.md`：极限重构模式专属手册（按需加载）。
-- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`worktree`、`run reserve`/`commit-reservation`/`release-reservation`、`selftest`（74 项）。
+- `scripts/wave_ops.py`：`snapshot`、`verify`、`export-review`、`dirty-pack`、`ledger`（含 Schema v3 `extreme`/`migrate`/`approve`、`awaiting_user`/`slice_reached` 非故障状态与审计门禁、`add-reviewer` 自动 `done` 与 `p0/p1/p2`、`checkpoint --expected-tree` / `--run` / `--verified-cmd --exit-code` 与 Monorepo 锁文件缓存、`upsert-wave --stage` 与 `superseded` 波次终态）、`run`（含 `--policy liveness|slice`、`--state slice_reached` 与 `heartbeat --extend-sec`）、`worktree`、`run reserve`/`commit-reservation`/`release-reservation`、`selftest`（89 项）。
 - `evals/evals.json`：模式、账本、租约、双环境工具/兜底、驾驶舱与负触发评测集。
 
 ## Output Standard

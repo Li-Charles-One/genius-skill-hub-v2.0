@@ -31,8 +31,10 @@ python3 scripts/wave_ops.py ledger migrate --repo <repo> --to-version 3|2 [--for
 python3 scripts/wave_ops.py ledger approve --repo <repo> --decision approved|rejected|changes_requested --actor "<actor>" --reason "<reason>" [--scope full-stop|wave|override] [--expected-revision <rev>]
 python3 scripts/wave_ops.py ledger emit-paseo-metadata --repo <repo>
 python3 scripts/wave_ops.py ledger upsert-wave --repo <repo> --wave-id W1 --owned-paths <p1,p2> --depends-on <W0,W2>
+python3 scripts/wave_ops.py ledger upsert-wave --repo <repo> --wave-id W1 --stage "Stage 3: W2" [--status superseded --next-action "已拆分为 W1A/W1B"]
 ```
 - `ledger init` 默认拒绝覆盖已有账本（重置须加 `--force`）；接入驾驶舱时必须传 `--workspace-id`，跨仓场景保留显式 `--file`。
+- `upsert-wave --stage` 在账本锁内同步顶层阶段，空白值拒绝。波次 `superseded` 是波次级终态，必须有非空 `--next-action` 原因，且不能存在活跃租约或 attached/archive_pending/workspace_archived worktree；它会释放静态 `ownedPaths` 占用并跳过完成门禁。
 - 未安装 `paseo-wave-cockpit` 时，关键节点跑 `emit-paseo-metadata` 并调用 `update_workspace(title, metadata)` 同步 `workspace.metadata.waveCockpit`（保留显式 `git.error`，Git 失败不伪装成干净）。
 
 ### 验证检查点与长跑租约
@@ -86,4 +88,4 @@ python3 scripts/wave_ops.py selftest
 ```
 - `--max-bytes N` 超限默认返回退出码 `3` 并输出按大小降序的 `filesBySize`，只有显式 `--allow-truncate` 才截断（截断包不得作为完整审查证据）。
 - `--readonly-snapshot` 隔离符号链接不越界、不改外部目标权限。
-- `selftest` 已为 74 项故障注入、差分等价与并发压测。新增并行引擎、worktree 创建与绑定、ownedPaths 重叠、symlink/rename/gitlink 安全边界、四阶段崩溃恢复 journal、两阶段预留、双围栏清理和集成验证门禁自测。原有快照、只读导出、缓存、checkpoint、租约策略、Schema 迁移、审批和 `evals.json` 完整性自测仍保留。通过标准是 `ok: true` 且 `74/74 passed`。
+- `selftest` 已为 89 项故障注入、差分等价与并发压测。新增并行引擎、worktree 创建与绑定、ownedPaths 重叠、symlink/rename/gitlink 安全边界、四阶段崩溃恢复 journal、两阶段预留、双围栏清理、集成验证门禁、`superseded` 波次入口阻断与终态镜像清理自测。原有快照、只读导出、缓存、checkpoint、租约策略、Schema 迁移、审批和 `evals.json` 完整性自测仍保留。通过标准是 `ok: true` 且 `89/89 passed`。
